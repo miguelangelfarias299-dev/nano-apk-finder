@@ -1,0 +1,48 @@
+name: Build NanoAPK (ARM64 Assembly)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Android SDK and NDK paths
+        run: |
+          echo "ANDROID_HOME=${ANDROID_HOME}"
+          echo "ANDROID_NDK_LATEST_HOME=${ANDROID_NDK_LATEST_HOME}"
+          test -d "${ANDROID_HOME}"
+          test -d "${ANDROID_NDK_LATEST_HOME}"
+
+      - name: Generate debug keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore debug.keystore \
+            -storepass android \
+            -keypass android \
+            -alias androiddebugkey \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=NanoAPK,O=Android,C=US"
+
+      - name: Build and sign ultra-lightweight APK
+        run: |
+          chmod +x build.sh
+          ./build.sh
+          ls -lh build/nano-apk-finder.apk
+          SIZE_BYTES=$(wc -c < build/nano-apk-finder.apk)
+          echo "Final APK size: ${SIZE_BYTES} bytes"
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nano-apk-finder-arm64
+          path: build/nano-apk-finder.apk
+          if-no-files-found: error
