@@ -34,12 +34,12 @@
 .equ RES_TYPE,      360         // 4 bytes (0=direct, 1=uptodown, 2=apkmirror)
 .equ MAX_RESULTS,   16
 
-.equ OFF_QUERY,     0x62000     // 64 bytes
-.equ OFF_STATUS,    0x62200     // 128 bytes
-.equ OFF_URL,       0x62300     // 512 bytes
-.equ OFF_DEST,      0x62500     // 512 bytes
-.equ OFF_TEMP,      0x62700     // 256 bytes
-.equ OFF_NUM,       0x62800     // 64 bytes
+.equ OFF_QUERY,     0x62000     // 64B  (4KB aligned)
+.equ OFF_STATUS,    0x63000     // 128B (4KB aligned)
+.equ OFF_URL,       0x64000     // 512B (4KB aligned)
+.equ OFF_DEST,      0x65000     // 512B (4KB aligned)
+.equ OFF_TEMP,      0x66000     // 256B (4KB aligned)
+.equ OFF_NUM,       0x67000     // 64B  (4KB aligned)
 
 // --- NDK / Input Constants ---
 .equ CMD_SET_WIN,   1
