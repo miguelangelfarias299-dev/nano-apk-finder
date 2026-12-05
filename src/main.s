@@ -2497,28 +2497,31 @@ font8x8:
     .byte 0x00,0x00,0x32,0x4C,0x00,0x00,0x00,0x00 // '~' 0x7E
 
 // ============================================================================
-// BSS State Variables
+// Initialized Data & BSS State Variables
 // ============================================================================
+.data
+.align 2
+g_pipe_fd:      .word -1
+g_win_w:        .word 360
+g_win_h:        .word 780
+g_buf_w:        .word 360
+g_buf_h:        .word 780
+g_running:      .word 1
+g_sel_idx:      .word -1
+
 .bss
 .align 3
 g_heap:         .quad 0
 g_window:       .quad 0
 g_input:        .quad 0
 g_looper:       .quad 0
-g_pipe_fd:      .word -1
-g_win_w:        .word 360
-g_win_h:        .word 780
-g_buf_w:        .word 360
-g_buf_h:        .word 780
 g_frame:        .word 0
-g_running:      .word 1
 g_app_state:    .word 0
 g_result_cnt:   .word 0
 g_scroll_y:     .word 0
 g_dl_pct:       .word 0
 g_dl_kb:        .word 0
 g_tot_kb:       .word 0
-g_sel_idx:      .word -1
 g_query_len:    .word 0
 g_kb_active:    .word 0
 g_touch_down:   .word 0
