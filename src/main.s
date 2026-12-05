@@ -76,6 +76,17 @@ asm_main_thread:
     stp x19, x20, [sp, #16]
     stp x21, x22, [sp, #32]
 
+    // Reset runtime flags for clean activity restarts
+    adrp x1, g_running
+    mov w0, #1
+    str w0, [x1, :lo12:g_running]
+    adrp x1, g_window
+    str xzr, [x1, :lo12:g_window]
+    adrp x1, g_input
+    str xzr, [x1, :lo12:g_input]
+    adrp x1, g_app_state
+    str wzr, [x1, :lo12:g_app_state]
+
     // 1. Allocate 512 KB working heap via Linux mmap syscall
     mov x0, #0
     mov x1, #HEAP_SIZE
@@ -211,9 +222,9 @@ asm_main_thread:
     str w2, [x1, :lo12:g_buf_w]
     adrp x1, g_buf_h
     str w0, [x1, :lo12:g_buf_h]
-    mov x0, x21
-    mov w1, #BUF_VIRTUAL_W
-    ldr w2, [x1, :lo12:g_buf_h]
+    mov w2, w0                  // height (save before overwriting x1!)
+    mov x0, x21                 // ANativeWindow*
+    mov w1, #BUF_VIRTUAL_W      // width = 360
     mov w3, #1                  // WINDOW_FORMAT_RGBA_8888
     bl ANativeWindow_setBuffersGeometry
 .Lskip_geom:
@@ -1443,8 +1454,11 @@ render_frame:
     ldr w20, [sp, #0]           // w20 = buf.width
     ldr w21, [sp, #4]           // w21 = buf.height
     ldr w22, [sp, #8]           // w22 = buf.stride
+    ldr w0,  [sp, #12]          // w0  = buf.format
     ldr x23, [sp, #16]          // x23 = buf.bits
     cbz x23, .Lrf_unlock
+    cmp w0, #4                  // Never overflow 16-bit RGB_565 buffers
+    b.eq .Lrf_unlock
 
     adrp x0, g_buf_w
     str w20, [x0, :lo12:g_buf_w]
