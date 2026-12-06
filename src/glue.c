@@ -450,3 +450,82 @@ int jni_install_apk(const char* file_path) {
     jni_detach(attached);
     return rc;
 }
+
+int jni_fetch_icon(const char* url_str, uint32_t* out_rgba_32x32) {
+    if (!url_str || !url_str[0] || !out_rgba_32x32) return -1;
+    int attached = 0;
+    JNIEnv* env = jni_attach(&attached);
+    if (!env) return -1;
+
+    if ((*env)->PushLocalFrame(env, 32) < 0) {
+        jni_detach(attached);
+        return -1;
+    }
+
+    int rc = -1;
+    int code = 0;
+    jobject conn = open_http_conn(env, url_str, &code);
+    if (conn && code >= 200 && code < 400) {
+        jclass cls_conn = (*env)->FindClass(env, "java/net/HttpURLConnection");
+        jmethodID mid_is = (*env)->GetMethodID(env, cls_conn, "getInputStream", "()Ljava/io/InputStream;");
+        jmethodID mid_disc = (*env)->GetMethodID(env, cls_conn, "disconnect", "()V");
+        jobject is = (*env)->CallObjectMethod(env, conn, mid_is);
+
+        if ((*env)->ExceptionCheck(env) || !is) {
+            (*env)->ExceptionClear(env);
+        } else {
+            jclass cls_bf = (*env)->FindClass(env, "android/graphics/BitmapFactory");
+            jmethodID mid_dec = (*env)->GetStaticMethodID(env, cls_bf, "decodeStream", "(Ljava/io/InputStream;)Landroid/graphics/Bitmap;");
+            jobject bmp = (*env)->CallStaticObjectMethod(env, cls_bf, mid_dec, is);
+
+            jclass cls_is = (*env)->FindClass(env, "java/io/InputStream");
+            jmethodID mid_close = (*env)->GetMethodID(env, cls_is, "close", "()V");
+            (*env)->CallVoidMethod(env, is, mid_close);
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+
+            if (bmp) {
+                jclass cls_bmp = (*env)->FindClass(env, "android/graphics/Bitmap");
+                jmethodID mid_scale = (*env)->GetStaticMethodID(env, cls_bmp, "createScaledBitmap", "(Landroid/graphics/Bitmap;IIZ)Landroid/graphics/Bitmap;");
+                jmethodID mid_pix = (*env)->GetMethodID(env, cls_bmp, "getPixels", "([IIIIIII)V");
+                jmethodID mid_rec = (*env)->GetMethodID(env, cls_bmp, "recycle", "()V");
+
+                jobject scaled = (*env)->CallStaticObjectMethod(env, cls_bmp, mid_scale, bmp, 32, 32, JNI_TRUE);
+                if (!(*env)->ExceptionCheck(env) && scaled) {
+                    jintArray jpix = (*env)->NewIntArray(env, 1024);
+                    (*env)->CallVoidMethod(env, scaled, mid_pix, jpix, 0, 32, 0, 0, 32, 32);
+                    if (!(*env)->ExceptionCheck(env)) {
+                        jint tmp[1024];
+                        (*env)->GetIntArrayRegion(env, jpix, 0, 1024, tmp);
+                        for (int i = 0; i < 1024; i++) {
+                            uint32_t c = (uint32_t)tmp[i];
+                            out_rgba_32x32[i] = (c & 0xFF00FF00u) | ((c & 0xFFu) << 16) | ((c >> 16) & 0xFFu);
+                        }
+                        rc = 0;
+                    } else {
+                        (*env)->ExceptionClear(env);
+                    }
+                    if (scaled != bmp) {
+                        (*env)->CallVoidMethod(env, scaled, mid_rec);
+                    }
+                } else {
+                    (*env)->ExceptionClear(env);
+                }
+                (*env)->CallVoidMethod(env, bmp, mid_rec);
+                if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+            } else {
+                if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+            }
+        }
+        (*env)->CallVoidMethod(env, conn, mid_disc);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    } else if (conn) {
+        jclass cls_conn = (*env)->FindClass(env, "java/net/HttpURLConnection");
+        jmethodID mid_disc = (*env)->GetMethodID(env, cls_conn, "disconnect", "()V");
+        (*env)->CallVoidMethod(env, conn, mid_disc);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    }
+
+    (*env)->PopLocalFrame(env, NULL);
+    jni_detach(attached);
+    return rc;
+}

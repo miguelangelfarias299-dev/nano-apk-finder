@@ -1,45 +1,64 @@
 // ============================================================================
-// NanoAPK Finder — 100% Procedural ARM64 (AArch64) NativeActivity Engine
+// NanoAPK Finder v2 — 100% Procedural ARM64 (AArch64) NativeActivity Engine
 // ============================================================================
-// - Zero XML layouts, zero PNG/SVG/TTF assets, zero Dalvik/ART UI classes.
-// - Direct pixel rendering into ANativeWindow_Buffer (RGBA_8888).
-// - Real-time bitwise procedural palette & 8x8 packed monochrome bitmap font.
-// - Direct Linux AArch64 syscalls (mmap, munmap, read) via `svc #0`.
-// - Fast ARM64 in-memory JSON/HTML pattern scanner for:
-//     Aptoide (ws75 JSON API), F-Droid (HTML + v1 API), Uptodown, APKMirror.
+// - Zero XML layouts, zero bundled PNG/SVG/TTF assets, zero classes.dex.
+// - Direct RGBA_8888 framebuffer rendering + alpha-blended 32x32 app icons.
+// - Built-in procedural on-screen QWERTY keyboard + hardware/IME key support.
+// - Two-tab UI: [BUSCAR] (5 sources incl. Malavida) + [DESCARGAS] (APK manager).
+// - Direct Linux AArch64 syscalls (mmap, munmap, read, openat, getdents64,
+//   lseek, close, unlinkat) via `svc #0`.
 // ============================================================================
 
 .text
 .align 2
 
 // --- Linux AArch64 Syscalls ---
+.equ SYS_UNLINKAT,  35
+.equ SYS_OPENAT,    56
+.equ SYS_CLOSE,     57
+.equ SYS_GETDENTS64,61
+.equ SYS_LSEEK,     62
 .equ SYS_READ,      63
 .equ SYS_MUNMAP,    215
 .equ SYS_MMAP,      222
+.equ AT_FDCWD,      -100
 .equ PROT_RW,       3
 .equ MAP_PRIV_ANON, 0x22
 
-// --- Heap Memory Layout (512 KB mmap) ---
-.equ HEAP_SIZE,     524288
+// --- Heap Memory Layout (1 MB mmap, all OFF_* 4KB-aligned) ---
+.equ HEAP_SIZE,     0x100000    // 1 MB
 .equ OFF_HTTP1,     0x00000     // 256 KB primary HTTP response buffer
 .equ HTTP1_MAX,     0x3FFF0
 .equ OFF_HTTP2,     0x40000     // 128 KB secondary HTTP response buffer
 .equ HTTP2_MAX,     0x1FFF0
-.equ OFF_RESULTS,   0x60000     // 16 * 384 = 6144 bytes
-.equ RES_STRIDE,    384
+.equ OFF_RESULTS,   0x60000     // 16 * 768 = 12288 bytes
+.equ RES_STRIDE,    768
 .equ RES_TITLE,     0           // 64 bytes
 .equ RES_VER,       64          // 24 bytes
 .equ RES_SRC,       88          // 16 bytes
 .equ RES_URL,       104         // 256 bytes
-.equ RES_TYPE,      360         // 4 bytes (0=direct, 1=uptodown, 2=apkmirror)
+.equ RES_ICON_URL,  360         // 256 bytes
+.equ RES_TYPE,      616         // 4 bytes (0=direct, 1=upto, 2=apkm, 3=malavida)
+.equ RES_ICON_OK,   620         // 4 bytes (1 = 32x32 RGBA ready)
 .equ MAX_RESULTS,   16
 
-.equ OFF_QUERY,     0x62000     // 64B  (4KB aligned)
-.equ OFF_STATUS,    0x63000     // 128B (4KB aligned)
-.equ OFF_URL,       0x64000     // 512B (4KB aligned)
-.equ OFF_DEST,      0x65000     // 512B (4KB aligned)
-.equ OFF_TEMP,      0x66000     // 256B (4KB aligned)
-.equ OFF_NUM,       0x67000     // 64B  (4KB aligned)
+.equ OFF_ICONS,     0x70000     // 16 * 4096 = 64 KB (32x32 RGBA8888 per slot)
+.equ ICON_STRIDE,   4096
+
+.equ OFF_DOWNLOADS, 0x80000     // 32 * 128 = 4096 bytes
+.equ DL_STRIDE,     128
+.equ DL_NAME,       0           // 96 bytes
+.equ DL_SIZE_KB,    96          // 8 bytes (uint64)
+.equ MAX_DOWNLOADS, 32
+
+.equ OFF_QUERY,     0x82000     // 64B  (4KB aligned)
+.equ OFF_STATUS,    0x83000     // 128B (4KB aligned)
+.equ OFF_URL,       0x84000     // 512B (4KB aligned)
+.equ OFF_DEST,      0x85000     // 512B (4KB aligned)
+.equ OFF_TEMP,      0x86000     // 256B (4KB aligned)
+.equ OFF_NUM,       0x87000     // 64B  (4KB aligned)
+.equ OFF_DENTS,     0x88000     // 8KB  (4KB aligned, getdents64 buffer)
+.equ OFF_DATADIR,   0x8A000     // 512B (4KB aligned, cached data dir)
 
 // --- NDK / Input Constants ---
 .equ CMD_SET_WIN,   1
@@ -87,9 +106,9 @@ asm_main_thread:
     adrp x1, g_app_state
     str wzr, [x1, :lo12:g_app_state]
 
-    // 1. Allocate 512 KB working heap via Linux mmap syscall
+    // 1. Allocate 1 MB working heap via Linux mmap syscall
     mov x0, #0
-    mov x1, #HEAP_SIZE
+    movz x1, #(HEAP_SIZE >> 16), lsl #16
     mov x2, #PROT_RW
     mov x3, #MAP_PRIV_ANON
     mov x4, #-1
@@ -112,17 +131,14 @@ asm_main_thread:
     mov w2, #120
     bl asm_strncpy
 
-    // Prepare destination APK path: <data_dir>/nano_dl.apk
+    // Cache data dir into OFF_DATADIR & scan initial downloads
     bl jni_get_data_dir
     mov x20, x0
-    add x0, x19, #OFF_DEST
+    add x0, x19, #OFF_DATADIR
     mov x1, x20
     mov w2, #460
     bl asm_strncpy
-    add x0, x19, #OFF_DEST
-    adrp x1, str_apk_suffix
-    add x1, x1, :lo12:str_apk_suffix
-    bl asm_strcat
+    bl refresh_downloads
 
     // 2. Prepare ALooper & attach command pipe fd
     mov w0, #ALOOPER_PREP_NONCB
@@ -152,7 +168,6 @@ asm_main_thread:
     adrp x0, g_window
     ldr x0, [x0, :lo12:g_window]
     cmp x0, #0
-    cset w1, ne
     mov w0, #20                 // 20ms (~50fps) when window active
     mov w2, #-1                 // -1 (wait indefinitely) when paused
     csel w0, w0, w2, ne
@@ -203,7 +218,6 @@ asm_main_thread:
     mov w22, w0
     mov x0, x21
     bl ANativeWindow_getHeight
-    // Compute virtual height preserving aspect ratio: h = (360 * win_h) / win_w
     cmp w22, #1
     b.lt .Lskip_geom
     cmp w0, #1
@@ -222,9 +236,9 @@ asm_main_thread:
     str w2, [x1, :lo12:g_buf_w]
     adrp x1, g_buf_h
     str w0, [x1, :lo12:g_buf_h]
-    mov w2, w0                  // height (save before overwriting x1!)
-    mov x0, x21                 // ANativeWindow*
-    mov w1, #BUF_VIRTUAL_W      // width = 360
+    mov w2, w0                  // save height before clobbering x1
+    mov x0, x21
+    mov w1, #BUF_VIRTUAL_W
     mov w3, #1                  // WINDOW_FORMAT_RGBA_8888
     bl ANativeWindow_setBuffersGeometry
 .Lskip_geom:
@@ -284,7 +298,7 @@ asm_main_thread:
     adrp x0, g_heap
     ldr x0, [x0, :lo12:g_heap]
     cbz x0, .Lmain_exit
-    mov x1, #HEAP_SIZE
+    movz x1, #(HEAP_SIZE >> 16), lsl #16
     mov x8, #SYS_MUNMAP
     svc #0
 
@@ -296,7 +310,7 @@ asm_main_thread:
     ret
 
 // ============================================================================
-// Input Event Processing (Touch + Android Soft Keyboard)
+// Input Event Processing (Touch + Keyboard)
 // ============================================================================
 process_input_events:
     stp x29, x30, [sp, #-48]!
@@ -313,7 +327,7 @@ process_input_events:
     mov x0, x19
     mov x1, sp
     bl AInputQueue_getEvent
-    ldr x20, [sp]               // x20 = AInputEvent*
+    ldr x20, [sp]
     add sp, sp, #16
     cmp w0, #0
     b.lt .Linp_done
@@ -357,7 +371,7 @@ process_input_events:
     ret
 
 // ============================================================================
-// Touch Handler: maps native window coords -> virtual 360xH buffer coords
+// Touch Handler (Tabs, Search Box, Procedural QWERTY Keyboard, List, Downloads)
 // ============================================================================
 handle_touch_event:
     stp x29, x30, [sp, #-48]!
@@ -365,21 +379,21 @@ handle_touch_event:
     stp x19, x20, [sp, #16]
     stp x21, x22, [sp, #32]
 
-    mov x19, x0                 // AInputEvent*
+    mov x19, x0
     bl AMotionEvent_getAction
-    and w20, w0, #0xff          // action
+    and w20, w0, #0xff
 
     mov x0, x19
     mov x1, #0
     bl AMotionEvent_getX
-    fcvtzs w21, s0              // raw X
+    fcvtzs w21, s0
 
     mov x0, x19
     mov x1, #0
     bl AMotionEvent_getY
-    fcvtzs w22, s0              // raw Y
+    fcvtzs w22, s0
 
-    // Scale X, Y -> virtual buffer coordinates
+    // Scale X, Y -> virtual buffer coordinates (360 x buf_h)
     adrp x0, g_win_w
     ldr w1, [x0, :lo12:g_win_w]
     adrp x0, g_buf_w
@@ -387,7 +401,7 @@ handle_touch_event:
     cmp w1, #1
     b.lt .Ltouch_ret
     mul w21, w21, w2
-    sdiv w21, w21, w1           // x21 = vx
+    sdiv w21, w21, w1           // w21 = vx
 
     adrp x0, g_win_h
     ldr w1, [x0, :lo12:g_win_h]
@@ -396,7 +410,7 @@ handle_touch_event:
     cmp w1, #1
     b.lt .Ltouch_ret
     mul w22, w22, w2
-    sdiv w22, w22, w1           // x22 = vy
+    sdiv w22, w22, w1           // w22 = vy
 
     cmp w20, #AMOTION_DOWN
     b.eq .Ltouch_down
@@ -426,9 +440,9 @@ handle_touch_event:
     cbz w1, .Ltouch_ret
     adrp x0, g_touch_y0
     ldr w1, [x0, :lo12:g_touch_y0]
-    sub w2, w1, w22             // dy = y0 - vy
+    sub w2, w1, w22
     cmp w2, #0
-    cneg w3, w2, lt             // abs(dy)
+    cneg w3, w2, lt
     adrp x0, g_drag_dist
     ldr w4, [x0, :lo12:g_drag_dist]
     cmp w3, w4
@@ -447,41 +461,83 @@ handle_touch_event:
     adrp x0, g_drag_dist
     ldr w0, [x0, :lo12:g_drag_dist]
     cmp w0, #12
-    b.gt .Ltouch_ret             // Was a scroll drag, not a tap
+    b.gt .Ltouch_ret
 
-    // --- Hit-testing taps ---
-    // 1. Search bar area: y in [31, 61]
-    cmp w22, #31
-    b.lt .Lcheck_list_tap
-    cmp w22, #61
-    b.gt .Lcheck_list_tap
+    // 1. Tab Bar hit-test: y in [28, 49]
+    cmp w22, #28
+    b.lt .Ltouch_ret
+    cmp w22, #49
+    b.gt .Lchk_kb_first
+    cmp w21, #180
+    b.ge .Ltap_tab_dl
+    adrp x0, g_active_tab
+    str wzr, [x0, :lo12:g_active_tab]
+    adrp x0, g_scroll_y
+    str wzr, [x0, :lo12:g_scroll_y]
+    b .Ltouch_ret
 
+.Ltap_tab_dl:
+    adrp x0, g_active_tab
+    mov w1, #1
+    str w1, [x0, :lo12:g_active_tab]
+    adrp x0, g_kb_active
+    str wzr, [x0, :lo12:g_kb_active]
+    adrp x0, g_scroll_y
+    str wzr, [x0, :lo12:g_scroll_y]
+    bl refresh_downloads
+    b .Ltouch_ret
+
+.Lchk_kb_first:
+    // 2. If procedural keyboard is active, check keyboard region: y >= buf_h - 174
+    adrp x0, g_kb_active
+    ldr w0, [x0, :lo12:g_kb_active]
+    cbz w0, .Lchk_tab_content
+    adrp x0, g_buf_h
+    ldr w1, [x0, :lo12:g_buf_h]
+    sub w1, w1, #174
+    cmp w22, w1
+    b.lt .Lchk_tab_content
+    mov w0, w21
+    sub w1, w22, w1             // ky = vy - (buf_h - 174)
+    bl handle_vkb_tap
+    b .Ltouch_ret
+
+.Lchk_tab_content:
+    adrp x0, g_active_tab
+    ldr w0, [x0, :lo12:g_active_tab]
+    cbnz w0, .Ltouch_downloads_tab
+
+    // --- SEARCH TAB TAPS ---
+    // Search Bar: y in [51, 81]
+    cmp w22, #51
+    b.lt .Ltouch_ret
+    cmp w22, #81
+    b.gt .Lchk_search_bottom
     cmp w21, #286
     b.ge .Ltap_go_btn
-    // Tapped search box -> activate & show soft keyboard
+    // Tapped search input -> open procedural QWERTY keyboard
     adrp x0, g_kb_active
     mov w1, #1
     str w1, [x0, :lo12:g_kb_active]
-    mov w0, #1
-    bl jni_show_keyboard
     b .Ltouch_ret
 
 .Ltap_go_btn:
+    adrp x0, g_kb_active
+    str wzr, [x0, :lo12:g_kb_active]
     mov w0, #0
     bl jni_show_keyboard
     bl start_search_async
     b .Ltouch_ret
 
-.Lcheck_list_tap:
-    // 2. Bottom [CLR] button: y >= buf_h - 42 && x >= 292
+.Lchk_search_bottom:
+    // Bottom [CLR] button (when keyboard hidden): y >= buf_h - 44 && x >= 292
     adrp x0, g_buf_h
     ldr w1, [x0, :lo12:g_buf_h]
     sub w2, w1, #44
     cmp w22, w2
-    b.lt .Lcheck_card_tap
+    b.lt .Lchk_card_tap
     cmp w21, #292
     b.lt .Ltouch_ret
-    // Clear query & results if idle
     adrp x0, g_app_state
     ldr w1, [x0, :lo12:g_app_state]
     cbnz w1, .Ltouch_ret
@@ -502,21 +558,58 @@ handle_touch_event:
     bl asm_strncpy
     b .Ltouch_ret
 
-.Lcheck_card_tap:
-    // 3. Result list card tap: y in [84, buf_h - 44)
-    cmp w22, #84
+.Lchk_card_tap:
+    // Result list cards start at y = 100, height = 52 px each
+    cmp w22, #100
     b.lt .Ltouch_ret
     adrp x0, g_scroll_y
     ldr w1, [x0, :lo12:g_scroll_y]
-    sub w0, w22, #84
+    sub w0, w22, #100
     add w0, w0, w1
-    mov w1, #44
-    udiv w0, w0, w1             // idx = (vy - 84 + scroll_y) / 44
+    mov w1, #52
+    udiv w0, w0, w1
     adrp x2, g_result_cnt
     ldr w2, [x2, :lo12:g_result_cnt]
     cmp w0, w2
     b.ge .Ltouch_ret
     bl start_download_async
+    b .Ltouch_ret
+
+    // --- DOWNLOADS TAB TAPS ---
+.Ltouch_downloads_tab:
+    // Top Refresh button: y in [54, 80] && x >= 256
+    cmp w22, #54
+    b.lt .Ltouch_ret
+    cmp w22, #80
+    b.gt .Lchk_dl_list_tap
+    cmp w21, #256
+    b.lt .Ltouch_ret
+    bl refresh_downloads
+    b .Ltouch_ret
+
+.Lchk_dl_list_tap:
+    // Downloaded APKs start at y = 92, height = 46 px each
+    cmp w22, #92
+    b.lt .Ltouch_ret
+    adrp x0, g_scroll_y
+    ldr w1, [x0, :lo12:g_scroll_y]
+    sub w0, w22, #92
+    add w0, w0, w1
+    mov w1, #46
+    udiv w0, w0, w1
+    adrp x2, g_dl_cnt
+    ldr w2, [x2, :lo12:g_dl_cnt]
+    cmp w0, w2
+    b.ge .Ltouch_ret
+
+    // Check if [DEL] button (x >= 306) or install tap
+    cmp w21, #306
+    b.ge .Ltap_dl_delete
+    bl install_downloaded_idx
+    b .Ltouch_ret
+
+.Ltap_dl_delete:
+    bl delete_downloaded_idx
 
 .Ltouch_ret:
     ldp x21, x22, [sp, #32]
@@ -525,8 +618,160 @@ handle_touch_event:
     ret
 
 // ============================================================================
-// Keyboard Handler: processes Android AKEYCODE_* events into QUERY_BUF
-// Returns w0 = 1 if consumed, 0 otherwise
+// Procedural On-Screen QWERTY Keyboard Hit-Test: handle_vkb_tap(w0=vx, w1=ky)
+// Keyboard total height = 174 px (5 rows: 0..33, 34..67, 68..101, 102..135, 136..170)
+// ============================================================================
+handle_vkb_tap:
+    stp x29, x30, [sp, #-32]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+
+    mov w19, w0                 // vx (0..359)
+    mov w20, w1                 // ky (0..173)
+
+    // Store flash feedback timestamp
+    adrp x2, g_frame
+    ldr w2, [x2, :lo12:g_frame]
+    adrp x3, g_vkb_flash
+    str w2, [x3, :lo12:g_vkb_flash]
+
+    cmp w20, #34
+    b.lt .Lvkb_row0
+    cmp w20, #68
+    b.lt .Lvkb_row1
+    cmp w20, #102
+    b.lt .Lvkb_row2
+    cmp w20, #136
+    b.lt .Lvkb_row3
+    b .Lvkb_row4
+
+.Lvkb_row0:                     // "1234567890" (10 keys, x = 5 + col*35)
+    sub w0, w19, #5
+    cmp w0, #0
+    b.lt .Lvkb_done
+    mov w1, #35
+    udiv w0, w0, w1
+    cmp w0, #10
+    b.ge .Lvkb_done
+    adrp x1, vkb_row0
+    add x1, x1, :lo12:vkb_row0
+    ldrb w0, [x1, x0]
+    b .Lvkb_append
+
+.Lvkb_row1:                     // "qwertyuiop" (10 keys, x = 5 + col*35)
+    sub w0, w19, #5
+    cmp w0, #0
+    b.lt .Lvkb_done
+    mov w1, #35
+    udiv w0, w0, w1
+    cmp w0, #10
+    b.ge .Lvkb_done
+    adrp x1, vkb_row1
+    add x1, x1, :lo12:vkb_row1
+    ldrb w0, [x1, x0]
+    b .Lvkb_append
+
+.Lvkb_row2:                     // "asdfghjkl" (9 keys, x = 18 + col*36)
+    sub w0, w19, #18
+    cmp w0, #0
+    b.lt .Lvkb_done
+    mov w1, #36
+    udiv w0, w0, w1
+    cmp w0, #9
+    b.ge .Lvkb_done
+    adrp x1, vkb_row2
+    add x1, x1, :lo12:vkb_row2
+    ldrb w0, [x1, x0]
+    b .Lvkb_append
+
+.Lvkb_row3:                     // "zxcvbnm.-" (9 keys, x = 18 + col*36)
+    sub w0, w19, #18
+    cmp w0, #0
+    b.lt .Lvkb_done
+    mov w1, #36
+    udiv w0, w0, w1
+    cmp w0, #9
+    b.ge .Lvkb_done
+    adrp x1, vkb_row3
+    add x1, x1, :lo12:vkb_row3
+    ldrb w0, [x1, x0]
+
+.Lvkb_append:
+    bl query_append_char
+    b .Lvkb_done
+
+.Lvkb_row4:                     // [v] 6..46 | [IME] 50..94 | [SPACE] 98..224 | [DEL] 228..284 | [GO] 288..354
+    cmp w19, #48
+    b.lt .Lvkb_hide
+    cmp w19, #96
+    b.lt .Lvkb_ime
+    cmp w19, #226
+    b.lt .Lvkb_space
+    cmp w19, #286
+    b.lt .Lvkb_del
+    // [GO]
+    adrp x0, g_kb_active
+    str wzr, [x0, :lo12:g_kb_active]
+    mov w0, #0
+    bl jni_show_keyboard
+    bl start_search_async
+    b .Lvkb_done
+
+.Lvkb_hide:
+    adrp x0, g_kb_active
+    str wzr, [x0, :lo12:g_kb_active]
+    mov w0, #0
+    bl jni_show_keyboard
+    b .Lvkb_done
+
+.Lvkb_ime:
+    mov w0, #1
+    bl jni_show_keyboard
+    b .Lvkb_done
+
+.Lvkb_space:
+    mov w0, #' '
+    bl query_append_char
+    b .Lvkb_done
+
+.Lvkb_del:
+    bl query_backspace
+
+.Lvkb_done:
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #32
+    ret
+
+query_append_char:
+    adrp x1, g_query_len
+    ldr w2, [x1, :lo12:g_query_len]
+    cmp w2, #31
+    b.ge .Lqac_ret
+    adrp x3, g_heap
+    ldr x3, [x3, :lo12:g_heap]
+    add x3, x3, #OFF_QUERY
+    strb w0, [x3, x2]
+    add w2, w2, #1
+    strb wzr, [x3, x2]
+    str w2, [x1, :lo12:g_query_len]
+.Lqac_ret:
+    ret
+
+query_backspace:
+    adrp x1, g_query_len
+    ldr w2, [x1, :lo12:g_query_len]
+    cbz w2, .Lqbs_ret
+    sub w2, w2, #1
+    str w2, [x1, :lo12:g_query_len]
+    adrp x3, g_heap
+    ldr x3, [x3, :lo12:g_heap]
+    add x3, x3, #OFF_QUERY
+    strb wzr, [x3, x2]
+.Lqbs_ret:
+    ret
+
+// ============================================================================
+// Hardware / IME Keyboard Handler
 // ============================================================================
 handle_key_event:
     stp x29, x30, [sp, #-32]!
@@ -545,18 +790,14 @@ handle_key_event:
     bl AKeyEvent_getKeyCode
     mov w20, w0
 
-    // Backspace (AKEYCODE_DEL = 67)
     cmp w20, #67
     b.eq .Lkey_del
-
-    // Enter (66) or Numpad Enter (160)
     cmp w20, #66
     b.eq .Lkey_enter
     cmp w20, #160
     b.eq .Lkey_enter
 
-    // Map keycode -> ASCII character in w0
-    cmp w20, #29                // A..Z = 29..54
+    cmp w20, #29
     b.lt .Lchk_digits
     cmp w20, #54
     b.gt .Lchk_digits
@@ -564,7 +805,7 @@ handle_key_event:
     b .Lkey_append
 
 .Lchk_digits:
-    cmp w20, #7                 // 0..9 = 7..16
+    cmp w20, #7
     b.lt .Lchk_punct
     cmp w20, #16
     b.gt .Lchk_punct
@@ -572,17 +813,14 @@ handle_key_event:
     b .Lkey_append
 
 .Lchk_punct:
-    cmp w20, #62                // SPACE
+    cmp w20, #62
     mov w1, #' '
     b.eq .Lkey_set1
-    cmp w20, #56                // PERIOD
+    cmp w20, #56
     mov w1, #'.'
     b.eq .Lkey_set1
-    cmp w20, #69                // MINUS
+    cmp w20, #69
     mov w1, #'-'
-    b.eq .Lkey_set1
-    cmp w20, #76                // SLASH
-    mov w1, #'/'
     b.eq .Lkey_set1
     b .Lkey_ignore
 
@@ -590,32 +828,16 @@ handle_key_event:
     mov w0, w1
 
 .Lkey_append:
-    adrp x1, g_query_len
-    ldr w2, [x1, :lo12:g_query_len]
-    cmp w2, #31                 // Fit cleanly inside search box (32 chars)
-    b.ge .Lkey_consumed
-    adrp x3, g_heap
-    ldr x3, [x3, :lo12:g_heap]
-    add x3, x3, #OFF_QUERY
-    strb w0, [x3, x2]
-    add w2, w2, #1
-    strb wzr, [x3, x2]
-    str w2, [x1, :lo12:g_query_len]
+    bl query_append_char
     b .Lkey_consumed
 
 .Lkey_del:
-    adrp x1, g_query_len
-    ldr w2, [x1, :lo12:g_query_len]
-    cbz w2, .Lkey_consumed
-    sub w2, w2, #1
-    str w2, [x1, :lo12:g_query_len]
-    adrp x3, g_heap
-    ldr x3, [x3, :lo12:g_heap]
-    add x3, x3, #OFF_QUERY
-    strb wzr, [x3, x2]
+    bl query_backspace
     b .Lkey_consumed
 
 .Lkey_enter:
+    adrp x0, g_kb_active
+    str wzr, [x0, :lo12:g_kb_active]
     mov w0, #0
     bl jni_show_keyboard
     bl start_search_async
@@ -633,24 +855,221 @@ handle_key_event:
     ret
 
 // ============================================================================
-// Clamp g_scroll_y in w1 to [0, max_scroll]
+// Clamp g_scroll_y in w1
 // ============================================================================
 clamp_scroll:
+    adrp x2, g_active_tab
+    ldr w2, [x2, :lo12:g_active_tab]
+    cbnz w2, .Lcs_dl
     adrp x2, g_result_cnt
     ldr w2, [x2, :lo12:g_result_cnt]
-    mov w3, #44
-    mul w2, w2, w3              // total_h
+    mov w3, #52
+    mul w2, w2, w3
     adrp x3, g_buf_h
     ldr w3, [x3, :lo12:g_buf_h]
-    sub w3, w3, #132            // visible list height = buf_h - 84 - 48
+    sub w3, w3, #150
+    b .Lcs_apply
+.Lcs_dl:
+    adrp x2, g_dl_cnt
+    ldr w2, [x2, :lo12:g_dl_cnt]
+    mov w3, #46
+    mul w2, w2, w3
+    adrp x3, g_buf_h
+    ldr w3, [x3, :lo12:g_buf_h]
+    sub w3, w3, #140
+.Lcs_apply:
     subs w2, w2, w3
-    csel w2, wzr, w2, lt        // max_scroll = max(0, total_h - list_h)
+    csel w2, wzr, w2, lt
     cmp w1, #0
     csel w1, wzr, w1, lt
     cmp w1, w2
     csel w1, w2, w1, gt
     adrp x0, g_scroll_y
     str w1, [x0, :lo12:g_scroll_y]
+    ret
+
+// ============================================================================
+// Downloads Directory Scanner & Manager (Direct Linux AArch64 Syscalls)
+// ============================================================================
+refresh_downloads:
+    stp x29, x30, [sp, #-64]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+    stp x23, x24, [sp, #48]
+
+    adrp x19, g_heap
+    ldr x19, [x19, :lo12:g_heap]
+    adrp x0, g_dl_cnt
+    str wzr, [x0, :lo12:g_dl_cnt]
+
+    // openat(AT_FDCWD, OFF_DATADIR, O_RDONLY, 0)
+    mov w0, #AT_FDCWD
+    add x1, x19, #OFF_DATADIR
+    mov w2, #0
+    mov w3, #0
+    mov x8, #SYS_OPENAT
+    svc #0
+    cmp w0, #0
+    b.lt .Lrd_done
+    mov w20, w0                 // dir fd
+
+    // getdents64(dir_fd, OFF_DENTS, 8192)
+    mov w0, w20
+    add x1, x19, #OFF_DENTS
+    mov w2, #8192
+    mov x8, #SYS_GETDENTS64
+    svc #0
+    mov x21, x0                 // bytes read
+
+    mov w0, w20
+    mov x8, #SYS_CLOSE
+    svc #0
+
+    cmp x21, #0
+    b.le .Lrd_done
+
+    add x22, x19, #OFF_DENTS    // cur dirent
+    add x23, x22, x21           // end ptr
+    mov w24, #0                 // dl count
+
+.Lrd_loop:
+    cmp x22, x23
+    b.ge .Lrd_done
+    cmp w24, #MAX_DOWNLOADS
+    b.ge .Lrd_done
+
+    ldrh w0, [x22, #16]         // d_reclen
+    cbz w0, .Lrd_done
+    ldrb w1, [x22, #18]         // d_type
+    add x2, x22, #19            // d_name
+    add x22, x22, x0            // advance to next dirent
+
+    cmp w1, #8                  // DT_REG
+    b.eq .Lrd_chk_ext
+    cbnz w1, .Lrd_loop          // also allow DT_UNKNOWN (0)
+
+.Lrd_chk_ext:
+    // Check if filename ends with ".apk"
+    mov x0, x2
+    adrp x1, str_apk_ext
+    add x1, x1, :lo12:str_apk_ext
+    bl asm_strstr
+    cbz x0, .Lrd_loop
+    ldrb w1, [x0, #4]
+    cbnz w1, .Lrd_loop          // must end right after ".apk"
+
+    // Store slot = OFF_DOWNLOADS + w24 * DL_STRIDE
+    mov w0, #DL_STRIDE
+    mul w0, w24, w0
+    add x3, x19, #OFF_DOWNLOADS
+    add x3, x3, x0
+    mov x0, x3
+    mov x1, x2
+    mov w2, #95
+    bl asm_strncpy
+
+    // Stat size via openat + lseek(SEEK_END) + close
+    add x0, x19, #OFF_TEMP
+    add x1, x19, #OFF_DATADIR
+    mov w2, #180
+    bl asm_strncpy
+    add x0, x19, #OFF_TEMP
+    adrp x1, str_slash
+    add x1, x1, :lo12:str_slash
+    bl asm_strcat
+    mov w0, #DL_STRIDE
+    mul w0, w24, w0
+    add x1, x19, #OFF_DOWNLOADS
+    add x1, x1, x0
+    add x0, x19, #OFF_TEMP
+    bl asm_strcat
+
+    mov w0, #AT_FDCWD
+    add x1, x19, #OFF_TEMP
+    mov w2, #0
+    mov w3, #0
+    mov x8, #SYS_OPENAT
+    svc #0
+    mov x4, #0
+    cmp w0, #0
+    b.lt .Lrd_store_sz
+    mov w5, w0
+    mov x1, #0
+    mov w2, #2                  // SEEK_END
+    mov x8, #SYS_LSEEK
+    svc #0
+    cmp x0, #0
+    csel x4, xzr, x0, lt
+    lsr x4, x4, #10             // bytes -> KB
+    mov w0, w5
+    mov x8, #SYS_CLOSE
+    svc #0
+
+.Lrd_store_sz:
+    mov w0, #DL_STRIDE
+    mul w0, w24, w0
+    add x3, x19, #OFF_DOWNLOADS
+    add x3, x3, x0
+    str x4, [x3, #DL_SIZE_KB]
+
+    add w24, w24, #1
+    adrp x0, g_dl_cnt
+    str w24, [x0, :lo12:g_dl_cnt]
+    b .Lrd_loop
+
+.Lrd_done:
+    ldp x23, x24, [sp, #48]
+    ldp x21, x22, [sp, #32]
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #64
+    ret
+
+build_dl_fullpath:              // w0 = idx -> fills OFF_TEMP
+    stp x29, x30, [sp, #-32]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    mov w20, w0
+    adrp x19, g_heap
+    ldr x19, [x19, :lo12:g_heap]
+    add x0, x19, #OFF_TEMP
+    add x1, x19, #OFF_DATADIR
+    mov w2, #180
+    bl asm_strncpy
+    add x0, x19, #OFF_TEMP
+    adrp x1, str_slash
+    add x1, x1, :lo12:str_slash
+    bl asm_strcat
+    mov w0, #DL_STRIDE
+    mul w0, w20, w0
+    add x1, x19, #OFF_DOWNLOADS
+    add x1, x1, x0
+    add x0, x19, #OFF_TEMP
+    bl asm_strcat
+    add x0, x19, #OFF_TEMP
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #32
+    ret
+
+install_downloaded_idx:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl build_dl_fullpath
+    bl jni_install_apk
+    ldp x29, x30, [sp], #16
+    ret
+
+delete_downloaded_idx:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl build_dl_fullpath
+    mov x1, x0
+    mov w0, #AT_FDCWD
+    mov w2, #0
+    mov x8, #SYS_UNLINKAT
+    svc #0
+    bl refresh_downloads
+    ldp x29, x30, [sp], #16
     ret
 
 // ============================================================================
@@ -661,10 +1080,10 @@ start_search_async:
     mov x29, sp
     adrp x0, g_app_state
     ldr w1, [x0, :lo12:g_app_state]
-    cbnz w1, .Lssa_ret          // Busy searching or downloading
+    cbnz w1, .Lssa_ret
     adrp x1, g_query_len
     ldr w1, [x1, :lo12:g_query_len]
-    cbz w1, .Lssa_ret           // Empty query
+    cbz w1, .Lssa_ret
     mov w1, #STATE_SEARCHING
     str w1, [x0, :lo12:g_app_state]
     adrp x0, search_worker
@@ -678,7 +1097,7 @@ start_search_async:
 start_download_async:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
-    mov w2, w0                  // selected index
+    mov w2, w0
     adrp x0, g_app_state
     ldr w1, [x0, :lo12:g_app_state]
     cbnz w1, .Lsda_ret
@@ -701,23 +1120,22 @@ start_download_async:
     ret
 
 // ============================================================================
-// Background Worker: Multi-Source Search (Aptoide, F-Droid, Uptodown, APKMirror)
+// Background Worker: Search 5 Sources + Stream 32x32 App Icons
 // ============================================================================
 search_worker:
-    stp x29, x30, [sp, #-32]!
+    stp x29, x30, [sp, #-48]!
     mov x29, sp
     stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
 
     adrp x19, g_heap
     ldr x19, [x19, :lo12:g_heap]
 
-    // Reset results & scroll
     adrp x0, g_result_cnt
     str wzr, [x0, :lo12:g_result_cnt]
     adrp x0, g_scroll_y
     str wzr, [x0, :lo12:g_scroll_y]
 
-    // URL-encode query into OFF_TEMP
     add x0, x19, #OFF_QUERY
     add x1, x19, #OFF_TEMP
     bl url_encode
@@ -730,7 +1148,15 @@ search_worker:
     bl asm_strncpy
     bl query_aptoide
 
-    // 2. F-Droid HTML + v1 JSON API
+    // 2. Malavida HTML
+    add x0, x19, #OFF_STATUS
+    adrp x1, str_srch_malavida
+    add x1, x1, :lo12:str_srch_malavida
+    mov w2, #120
+    bl asm_strncpy
+    bl query_malavida
+
+    // 3. F-Droid HTML + v1 JSON API
     add x0, x19, #OFF_STATUS
     adrp x1, str_srch_fdroid
     add x1, x1, :lo12:str_srch_fdroid
@@ -738,7 +1164,7 @@ search_worker:
     bl asm_strncpy
     bl query_fdroid
 
-    // 3. Uptodown HTML
+    // 4. Uptodown HTML
     add x0, x19, #OFF_STATUS
     adrp x1, str_srch_uptodown
     add x1, x1, :lo12:str_srch_uptodown
@@ -746,7 +1172,7 @@ search_worker:
     bl asm_strncpy
     bl query_uptodown
 
-    // 4. APKMirror HTML
+    // 5. APKMirror HTML
     add x0, x19, #OFF_STATUS
     adrp x1, str_srch_apkmirror
     add x1, x1, :lo12:str_srch_apkmirror
@@ -754,11 +1180,11 @@ search_worker:
     bl asm_strncpy
     bl query_apkmirror
 
-    // Build summary status: "FOUND N APKS - TAP TO INSTALL"
     adrp x0, g_result_cnt
     ldr w20, [x0, :lo12:g_result_cnt]
     cbz w20, .Lsw_none
 
+    // Status: "FOUND N APKS (LOADING ICONS...)"
     add x0, x19, #OFF_STATUS
     adrp x1, str_found_pre
     add x1, x1, :lo12:str_found_pre
@@ -774,7 +1200,32 @@ search_worker:
     adrp x1, str_found_post
     add x1, x1, :lo12:str_found_post
     bl asm_strcat
-    b .Lsw_done
+
+    // Fetch 32x32 RGBA icons asynchronously into OFF_ICONS
+    mov w21, #0
+.Lsw_icon_loop:
+    cmp w21, w20
+    b.ge .Lsw_done
+    mov w0, #RES_STRIDE
+    mul w0, w21, w0
+    add x22, x19, #OFF_RESULTS
+    add x22, x22, x0
+    add x0, x22, #RES_ICON_URL
+    ldrb w1, [x0]
+    cbz w1, .Lsw_icon_next
+
+    mov w1, #ICON_STRIDE
+    mul w2, w21, w1
+    add x1, x19, #OFF_ICONS
+    add x1, x1, x2
+    bl jni_fetch_icon
+    cbnz w0, .Lsw_icon_next
+    dmb ish
+    mov w0, #1
+    str w0, [x22, #RES_ICON_OK]
+.Lsw_icon_next:
+    add w21, w21, #1
+    b .Lsw_icon_loop
 
 .Lsw_none:
     add x0, x19, #OFF_STATUS
@@ -788,12 +1239,13 @@ search_worker:
     adrp x0, g_app_state
     str wzr, [x0, :lo12:g_app_state]
     mov x0, #0
+    ldp x21, x22, [sp, #32]
     ldp x19, x20, [sp, #16]
-    ldp x29, x30, [sp], #32
+    ldp x29, x30, [sp], #48
     ret
 
 // ============================================================================
-// Source 1: Aptoide (https://ws75.aptoide.com/api/7/apps/search?query=...&limit=6)
+// Source 1: Aptoide JSON API (extracts title, version, APK path, AND icon URL)
 // ============================================================================
 query_aptoide:
     stp x29, x30, [sp, #-48]!
@@ -824,18 +1276,17 @@ query_aptoide:
     cmp w0, #16
     b.lt .Lap_done
 
-    add x20, x19, #OFF_HTTP1    // cursor
-    mov w21, #0                 // per-source count
+    add x20, x19, #OFF_HTTP1
+    mov w21, #0
 
 .Lap_loop:
-    cmp w21, #5
+    cmp w21, #4
     b.ge .Lap_done
     adrp x0, g_result_cnt
     ldr w0, [x0, :lo12:g_result_cnt]
     cmp w0, #MAX_RESULTS
     b.ge .Lap_done
 
-    // Find next app node: "data":{
     mov x0, x20
     adrp x1, pat_data_obj
     add x1, x1, :lo12:pat_data_obj
@@ -843,12 +1294,11 @@ query_aptoide:
     cbz x0, .Lap_done
     add x20, x0, #8
 
-    // Allocate result slot pointer in x22
     bl alloc_result_slot
     cbz x0, .Lap_done
     mov x22, x0
 
-    // Extract "name":"..."
+    // "name":"..."
     mov x0, x20
     adrp x1, pat_json_name
     add x1, x1, :lo12:pat_json_name
@@ -859,7 +1309,22 @@ query_aptoide:
     mov w2, #63
     bl copy_json_str
 
-    // Extract "vername":"..."
+    // "icon":"https://..." (optional)
+    mov x0, x20
+    adrp x1, pat_json_icon
+    add x1, x1, :lo12:pat_json_icon
+    bl asm_strstr
+    cbz x0, .Lap_ver
+    sub x1, x0, x20
+    cmp x1, #1800
+    b.gt .Lap_ver
+    add x0, x0, #8
+    add x1, x22, #RES_ICON_URL
+    mov w2, #255
+    bl copy_json_str
+
+.Lap_ver:
+    // "vername":"..."
     mov x0, x20
     adrp x1, pat_json_ver
     add x1, x1, :lo12:pat_json_ver
@@ -870,7 +1335,7 @@ query_aptoide:
     mov w2, #23
     bl copy_json_str
 
-    // Extract "path":"https://...apk"
+    // "path":"https://...apk"
     mov x0, x20
     adrp x1, pat_json_path
     add x1, x1, :lo12:pat_json_path
@@ -880,9 +1345,8 @@ query_aptoide:
     add x1, x22, #RES_URL
     mov w2, #255
     bl copy_json_str
-    mov x20, x0                 // advance cursor past URL
+    mov x20, x0
 
-    // Verify URL starts with http
     add x0, x22, #RES_URL
     adrp x1, pat_http
     add x1, x1, :lo12:pat_http
@@ -894,7 +1358,7 @@ query_aptoide:
     add x1, x1, :lo12:src_aptoide
     mov w2, #15
     bl asm_strncpy
-    str wzr, [x22, #RES_TYPE]   // 0 = direct APK
+    str wzr, [x22, #RES_TYPE]
 
     bl commit_result_slot
     add w21, w21, #1
@@ -907,14 +1371,146 @@ query_aptoide:
     ret
 
 // ============================================================================
-// Source 2: F-Droid (search HTML -> /api/v1/packages/<pkg> -> repo/<pkg>_<ver>.apk)
+// Source 2: Malavida (https://www.malavida.com/en/s/<query>)
 // ============================================================================
-query_fdroid:
-    stp x29, x30, [sp, #-64]!
+query_malavida:
+    stp x29, x30, [sp, #-48]!
     mov x29, sp
     stp x19, x20, [sp, #16]
     stp x21, x22, [sp, #32]
-    stp x23, x24, [sp, #48]
+
+    adrp x19, g_heap
+    ldr x19, [x19, :lo12:g_heap]
+
+    add x0, x19, #OFF_URL
+    adrp x1, str_url_malavida
+    add x1, x1, :lo12:str_url_malavida
+    mov w2, #256
+    bl asm_strncpy
+    // Malavida search path uses '-' for spaces in OFF_QUERY
+    add x0, x19, #OFF_QUERY
+    add x1, x19, #OFF_NUM
+    bl slug_encode
+    add x0, x19, #OFF_URL
+    add x1, x19, #OFF_NUM
+    bl asm_strcat
+
+    add x0, x19, #OFF_URL
+    add x1, x19, #OFF_HTTP1
+    mov w2, #HTTP1_MAX
+    bl jni_http_get
+    cmp w0, #16
+    b.lt .Lmv_done
+
+    add x20, x19, #OFF_HTTP1
+    mov w21, #0
+
+.Lmv_loop:
+    cmp w21, #3
+    b.ge .Lmv_done
+    adrp x0, g_result_cnt
+    ldr w0, [x0, :lo12:g_result_cnt]
+    cmp w0, #MAX_RESULTS
+    b.ge .Lmv_done
+
+    // Find app card link: "https://www.malavida.com/en/soft/"
+    mov x0, x20
+    adrp x1, pat_mv_soft
+    add x1, x1, :lo12:pat_mv_soft
+    bl asm_strstr
+    cbz x0, .Lmv_done
+    mov x2, x0
+
+    bl alloc_result_slot
+    cbz x0, .Lmv_done
+    mov x22, x0
+
+    mov x0, x2
+    add x1, x22, #RES_URL
+    mov w2, #235
+    bl copy_until_quote
+    mov x20, x0
+
+    // Ensure it ends with /download (if not already)
+    add x0, x22, #RES_URL
+    adrp x1, pat_android_seg
+    add x1, x1, :lo12:pat_android_seg
+    bl asm_strstr
+    cbz x0, .Lmv_loop
+
+    add x0, x22, #RES_URL
+    adrp x1, str_dl_suffix_mv
+    add x1, x1, :lo12:str_dl_suffix_mv
+    bl asm_strcat
+
+    // Try finding nearby Malavida icon: "https://imag.malavida.com/mvimg/"
+    sub x0, x2, #400
+    add x1, x19, #OFF_HTTP1
+    cmp x0, x1
+    csel x0, x1, x0, lt
+    adrp x1, pat_mv_icon
+    add x1, x1, :lo12:pat_mv_icon
+    bl asm_strstr
+    cbz x0, .Lmv_title
+    sub x1, x0, x2
+    cmp x1, #800
+    b.gt .Lmv_title
+    add x1, x22, #RES_ICON_URL
+    mov w2, #255
+    bl copy_until_quote
+
+.Lmv_title:
+    // Title after '>' or from slug
+    mov x0, x20
+    adrp x1, pat_gt
+    add x1, x1, :lo12:pat_gt
+    bl asm_strstr
+    cbz x0, .Lmv_loop
+    add x0, x0, #1
+    add x1, x22, #RES_TITLE
+    mov w2, #63
+    bl copy_html_text
+    add x0, x22, #RES_TITLE
+    ldrb w0, [x0]
+    cbnz w0, .Lmv_meta
+    // Fallback title from URL slug after /soft/
+    add x0, x2, #33
+    add x1, x22, #RES_TITLE
+    mov w2, #40
+    bl copy_token_until_slash_quote
+
+.Lmv_meta:
+    add x0, x22, #RES_VER
+    adrp x1, str_latest
+    add x1, x1, :lo12:str_latest
+    mov w2, #23
+    bl asm_strncpy
+    add x0, x22, #RES_SRC
+    adrp x1, src_malavida
+    add x1, x1, :lo12:src_malavida
+    mov w2, #15
+    bl asm_strncpy
+    mov w0, #3                  // 3 = resolve Malavida /download page
+    str w0, [x22, #RES_TYPE]
+
+    bl commit_result_slot
+    add w21, w21, #1
+    b .Lmv_loop
+
+.Lmv_done:
+    ldp x21, x22, [sp, #32]
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #48
+    ret
+
+// ============================================================================
+// Source 3: F-Droid (HTML -> /api/v1/packages/<pkg> + repo icon)
+// ============================================================================
+query_fdroid:
+    stp x29, x30, [sp, #-48]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
 
     adrp x19, g_heap
     ldr x19, [x19, :lo12:g_heap]
@@ -935,11 +1531,11 @@ query_fdroid:
     cmp w0, #16
     b.lt .Lfd_done
 
-    add x20, x19, #OFF_HTTP1    // cursor
-    mov w21, #0                 // found count
+    add x20, x19, #OFF_HTTP1
+    mov w21, #0
 
 .Lfd_loop:
-    cmp w21, #4
+    cmp w21, #3
     b.ge .Lfd_done
     adrp x0, g_result_cnt
     ldr w0, [x0, :lo12:g_result_cnt]
@@ -951,17 +1547,15 @@ query_fdroid:
     add x1, x1, :lo12:pat_fdroid_pkg
     bl asm_strstr
     cbz x0, .Lfd_done
-    add x0, x0, #10             // skip "/packages/"
-    // Copy package name into stack buffer [sp-64]? Use OFF_NUM+... wait: use stack 64B!
+    add x0, x0, #10
     sub sp, sp, #64
     mov x1, sp
     mov w2, #60
     bl copy_token_until_slash_quote
-    mov x20, x0                 // advance cursor
+    mov x20, x0
     ldrb w0, [sp]
     cbz w0, .Lfd_skip_pop
 
-    // Query F-Droid package API into OFF_HTTP2
     add x0, x19, #OFF_URL
     adrp x1, str_url_fdroid_api
     add x1, x1, :lo12:str_url_fdroid_api
@@ -982,13 +1576,11 @@ query_fdroid:
     cbz x0, .Lfd_skip_pop
     mov x22, x0
 
-    // Title: use package name or <h4 class="package-name"> from HTML
     add x0, x22, #RES_TITLE
     mov x1, sp
     mov w2, #63
     bl asm_strncpy
 
-    // Extract "versionName":"..."
     add x0, x19, #OFF_HTTP2
     adrp x1, pat_fd_vername
     add x1, x1, :lo12:pat_fd_vername
@@ -999,7 +1591,6 @@ query_fdroid:
     mov w2, #23
     bl copy_json_str
 
-    // Extract "versionCode":12345
     add x0, x19, #OFF_HTTP2
     adrp x1, pat_fd_vercode
     add x1, x1, :lo12:pat_fd_vercode
@@ -1013,7 +1604,7 @@ query_fdroid:
     ldrb w0, [x0]
     cbz w0, .Lfd_skip_pop
 
-    // Build URL: https://f-droid.org/repo/<pkg>_<vercode>.apk
+    // Build APK URL: https://f-droid.org/repo/<pkg>_<vercode>.apk
     add x0, x22, #RES_URL
     adrp x1, str_url_fdroid_repo
     add x1, x1, :lo12:str_url_fdroid_repo
@@ -1034,12 +1625,26 @@ query_fdroid:
     add x1, x1, :lo12:str_apk_ext
     bl asm_strcat
 
+    // Build Icon URL: https://f-droid.org/repo/<pkg>/en-US/icon.png
+    add x0, x22, #RES_ICON_URL
+    adrp x1, str_url_fdroid_repo
+    add x1, x1, :lo12:str_url_fdroid_repo
+    mov w2, #255
+    bl asm_strncpy
+    add x0, x22, #RES_ICON_URL
+    mov x1, sp
+    bl asm_strcat
+    add x0, x22, #RES_ICON_URL
+    adrp x1, str_fdroid_icon_end
+    add x1, x1, :lo12:str_fdroid_icon_end
+    bl asm_strcat
+
     add x0, x22, #RES_SRC
     adrp x1, src_fdroid
     add x1, x1, :lo12:src_fdroid
     mov w2, #15
     bl asm_strncpy
-    str wzr, [x22, #RES_TYPE]   // 0 = direct APK
+    str wzr, [x22, #RES_TYPE]
 
     bl commit_result_slot
     add w21, w21, #1
@@ -1049,14 +1654,13 @@ query_fdroid:
     b .Lfd_loop
 
 .Lfd_done:
-    ldp x23, x24, [sp, #48]
     ldp x21, x22, [sp, #32]
     ldp x19, x20, [sp, #16]
-    ldp x29, x30, [sp], #64
+    ldp x29, x30, [sp], #48
     ret
 
 // ============================================================================
-// Source 3: Uptodown (https://en.uptodown.com/android/search?q=...)
+// Source 4: Uptodown HTML (also extracts img.utdstc.com icon)
 // ============================================================================
 query_uptodown:
     stp x29, x30, [sp, #-48]!
@@ -1087,20 +1691,18 @@ query_uptodown:
     mov w21, #0
 
 .Lup_loop:
-    cmp w21, #4
+    cmp w21, #3
     b.ge .Lup_done
     adrp x0, g_result_cnt
     ldr w0, [x0, :lo12:g_result_cnt]
     cmp w0, #MAX_RESULTS
     b.ge .Lup_done
 
-    // Look for .en.uptodown.com/android"
     mov x0, x20
     adrp x1, pat_uptodown_href
     add x1, x1, :lo12:pat_uptodown_href
     bl asm_strstr
     cbz x0, .Lup_done
-    // Scan backward up to 80 bytes for "https://"
     mov x2, x0
     mov w3, #80
 .Lup_back:
@@ -1117,7 +1719,7 @@ query_uptodown:
     b .Lup_loop
 
 .Lup_found_q:
-    add x2, x2, #1              // start of URL
+    add x2, x2, #1
     bl alloc_result_slot
     cbz x0, .Lup_done
     mov x22, x0
@@ -1128,13 +1730,28 @@ query_uptodown:
     bl copy_until_quote
     mov x20, x0
 
-    // Append /download to URL
     add x0, x22, #RES_URL
     adrp x1, str_dl_suffix
     add x1, x1, :lo12:str_dl_suffix
     bl asm_strcat
 
-    // Extract title after next '>'
+    // Look backward for Uptodown icon: "https://img.utdstc.com/icon/"
+    sub x0, x2, #500
+    add x1, x19, #OFF_HTTP1
+    cmp x0, x1
+    csel x0, x1, x0, lt
+    adrp x1, pat_upto_icon
+    add x1, x1, :lo12:pat_upto_icon
+    bl asm_strstr
+    cbz x0, .Lup_title
+    sub x1, x0, x2
+    cmp x1, #700
+    b.gt .Lup_title
+    add x1, x22, #RES_ICON_URL
+    mov w2, #255
+    bl copy_until_quote
+
+.Lup_title:
     mov x0, x20
     adrp x1, pat_gt
     add x1, x1, :lo12:pat_gt
@@ -1158,7 +1775,7 @@ query_uptodown:
     add x1, x1, :lo12:src_uptodown
     mov w2, #15
     bl asm_strncpy
-    mov w0, #1                  // 1 = resolve Uptodown /download page
+    mov w0, #1
     str w0, [x22, #RES_TYPE]
 
     bl commit_result_slot
@@ -1172,7 +1789,7 @@ query_uptodown:
     ret
 
 // ============================================================================
-// Source 4: APKMirror (https://www.apkmirror.com/?post_type=app_release&searchtype=apk&s=...)
+// Source 5: APKMirror HTML
 // ============================================================================
 query_apkmirror:
     stp x29, x30, [sp, #-48]!
@@ -1215,14 +1832,14 @@ query_apkmirror:
     add x1, x1, :lo12:pat_apkm_href
     bl asm_strstr
     cbz x0, .Lam_done
-    add x20, x0, #18            // past 'class="fontBlack" '
+    add x20, x0, #18
 
     mov x0, x20
     adrp x1, pat_href
     add x1, x1, :lo12:pat_href
     bl asm_strstr
     cbz x0, .Lam_done
-    add x2, x0, #6              // start of /apk/...
+    add x2, x0, #6
 
     bl alloc_result_slot
     cbz x0, .Lam_done
@@ -1242,7 +1859,6 @@ query_apkmirror:
     add x1, x19, #OFF_TEMP
     bl asm_strcat
 
-    // Extract title after '>'
     mov x0, x20
     adrp x1, pat_gt
     add x1, x1, :lo12:pat_gt
@@ -1266,7 +1882,7 @@ query_apkmirror:
     add x1, x1, :lo12:src_apkmirror
     mov w2, #15
     bl asm_strncpy
-    mov w0, #2                  // 2 = resolve APKMirror page
+    mov w0, #2
     str w0, [x22, #RES_TYPE]
 
     bl commit_result_slot
@@ -1280,7 +1896,7 @@ query_apkmirror:
     ret
 
 // ============================================================================
-// Background Worker: Resolve (if needed), Download APK, Launch ACTION_VIEW
+// Background Worker: Resolve, Download to Named APK File, Launch Installer
 // ============================================================================
 download_worker:
     stp x29, x30, [sp, #-48]!
@@ -1296,18 +1912,37 @@ download_worker:
     mov w1, #RES_STRIDE
     mul w0, w20, w1
     add x21, x19, #OFF_RESULTS
-    add x21, x21, x0            // x21 = selected result slot
+    add x21, x21, x0
 
-    // Copy URL to OFF_URL
+    // Build destination file path: <datadir>/<sanitized_title>.apk
+    add x0, x19, #OFF_DEST
+    add x1, x19, #OFF_DATADIR
+    mov w2, #360
+    bl asm_strncpy
+    add x0, x19, #OFF_DEST
+    adrp x1, str_slash
+    add x1, x1, :lo12:str_slash
+    bl asm_strcat
+    add x0, x21, #RES_TITLE
+    add x1, x19, #OFF_TEMP
+    bl make_safe_filename
+    add x0, x19, #OFF_DEST
+    add x1, x19, #OFF_TEMP
+    bl asm_strcat
+    add x0, x19, #OFF_DEST
+    adrp x1, str_apk_ext
+    add x1, x1, :lo12:str_apk_ext
+    bl asm_strcat
+
+    // Copy source URL to OFF_URL
     add x0, x19, #OFF_URL
     add x1, x21, #RES_URL
     mov w2, #510
     bl asm_strncpy
 
     ldr w22, [x21, #RES_TYPE]
-    cbz w22, .Ldl_start         // Direct APK URL!
+    cbz w22, .Ldl_start
 
-    // Resolve Uptodown or APKMirror HTML page
     add x0, x19, #OFF_STATUS
     adrp x1, str_resolving
     add x1, x1, :lo12:str_resolving
@@ -1321,10 +1956,13 @@ download_worker:
     cmp w0, #16
     b.lt .Ldl_fail
 
-    // Scan for direct dw.uptodown.com or data-url or download.php
     cmp w22, #1
-    b.ne .Lres_apkm
+    b.eq .Lres_upto
+    cmp w22, #3
+    b.eq .Lres_malavida
+    b .Lres_apkm
 
+.Lres_upto:
     add x0, x19, #OFF_HTTP2
     adrp x1, pat_dw_uptodown
     add x1, x1, :lo12:pat_dw_uptodown
@@ -1342,13 +1980,35 @@ download_worker:
     add x1, x1, :lo12:str_dw_prefix
     mov w2, #64
     bl asm_strncpy
-    add x0, x2, #0
+    mov x0, x2
     add x1, x19, #OFF_TEMP
     mov w2, #250
     bl copy_until_quote
     add x0, x19, #OFF_URL
     add x1, x19, #OFF_TEMP
     bl asm_strcat
+    b .Ldl_start
+
+.Lres_malavida:
+    // Malavida download page contains direct dl.malavida.com or .apk URL
+    add x0, x19, #OFF_HTTP2
+    adrp x1, pat_mv_dl
+    add x1, x1, :lo12:pat_mv_dl
+    bl asm_strstr
+    cbnz x0, .Lres_copy_url
+    add x0, x19, #OFF_HTTP2
+    adrp x1, pat_mv_btn
+    add x1, x1, :lo12:pat_mv_btn
+    bl asm_strstr
+    cbz x0, .Ldl_fail
+    adrp x1, pat_href
+    add x1, x1, :lo12:pat_href
+    bl asm_strstr
+    cbz x0, .Ldl_fail
+    add x0, x0, #6
+    add x1, x19, #OFF_URL
+    mov w2, #510
+    bl copy_until_quote
     b .Ldl_start
 
 .Lres_copy_url:
@@ -1398,7 +2058,8 @@ download_worker:
     bl jni_download_file
     cbnz w0, .Ldl_fail
 
-    // Launch native Android Installer Intent (ACTION_VIEW)
+    bl refresh_downloads
+
     add x0, x19, #OFF_STATUS
     adrp x1, str_installing
     add x1, x1, :lo12:str_installing
@@ -1428,7 +2089,7 @@ download_worker:
     ret
 
 // ============================================================================
-// Procedural Framebuffer Renderer (ANativeWindow_Buffer)
+// Procedural Framebuffer Renderer (Header + Tabs + Search/Downloads + Keyboard)
 // ============================================================================
 render_frame:
     stp x29, x30, [sp, #-112]!
@@ -1443,7 +2104,6 @@ render_frame:
     ldr x19, [x0, :lo12:g_window]
     cbz x19, .Lrf_ret
 
-    // Lock ANativeWindow_Buffer (64 bytes on stack: sp+96? Use sub sp,#64!)
     sub sp, sp, #64
     mov x0, x19
     mov x1, sp
@@ -1457,7 +2117,7 @@ render_frame:
     ldr w0,  [sp, #12]          // w0  = buf.format
     ldr x23, [sp, #16]          // x23 = buf.bits
     cbz x23, .Lrf_unlock
-    cmp w0, #4                  // Never overflow 16-bit RGB_565 buffers
+    cmp w0, #4                  // Avoid overflow if RGB_565
     b.eq .Lrf_unlock
 
     adrp x0, g_buf_w
@@ -1468,40 +2128,38 @@ render_frame:
     adrp x0, g_frame
     ldr w24, [x0, :lo12:g_frame]
     add w1, w24, #1
-    str w1, [x0, :lo12:g_frame] // w24 = frame tick
+    str w1, [x0, :lo12:g_frame]
 
     adrp x0, g_heap
-    ldr x25, [x0, :lo12:g_heap] // x25 = g_heap
+    ldr x25, [x0, :lo12:g_heap]
 
     // ------------------------------------------------------------------------
-    // 1. Procedural Demoscene Bitwise Background (XOR plasma + scanlines)
+    // 1. Procedural Demoscene Bitwise Plasma Background
     // ------------------------------------------------------------------------
-    mov w10, #0                 // y = 0
+    mov w10, #0
 .Lbg_y:
     cmp w10, w21
     b.ge .Lbg_done
-    mul w11, w10, w22           // row_off = y * stride
-    add x12, x23, x11, lsl #2   // row_ptr
-    and w13, w10, #1            // scanline bit
-    mov w14, #0                 // x = 0
+    mul w11, w10, w22
+    add x12, x23, x11, lsl #2
+    and w13, w10, #1
+    mov w14, #0
 .Lbg_x:
     cmp w14, w20
     b.ge .Lbg_next_y
-    // Bitwise procedural color: R, G, B from (x+t)^(y-t)
     add w0, w14, w24
     sub w1, w10, w24, lsr #1
     eor w2, w0, w1
-    and w3, w2, #0x1F           // 0..31 plasma ripple
-    add w4, w3, #8              // B = 8..39
+    and w3, w2, #0x1F
+    add w4, w3, #8
     lsr w5, w3, #1
-    add w5, w5, #4              // G = 4..19
+    add w5, w5, #4
     lsr w6, w3, #2
-    add w6, w6, #2              // R = 2..9
+    add w6, w6, #2
     cbz w13, .Lbg_noscan
     sub w4, w4, #4
     sub w5, w5, #2
 .Lbg_noscan:
-    // Pack RGBA_8888 (LE: 0xAABBGGRR)
     movz w7, #0xFF00, lsl #16
     orr w7, w7, w4, lsl #16
     orr w7, w7, w5, lsl #8
@@ -1515,7 +2173,7 @@ render_frame:
 .Lbg_done:
 
     // ------------------------------------------------------------------------
-    // 2. Procedural Header Bar (y = 0..27) with cyan-violet gradient
+    // 2. Procedural Header (y = 0..27) + Tab Bar (y = 28..48)
     // ------------------------------------------------------------------------
     mov w10, #0
 .Lhdr_y:
@@ -1527,7 +2185,6 @@ render_frame:
 .Lhdr_x:
     cmp w14, w20
     b.ge .Lhdr_ny
-    // R = (x >> 2) & 0x7F, G = 40 + (y << 1), B = 120 + (x >> 2)
     lsr w4, w14, #2
     and w4, w4, #0x7F
     add w5, w10, #20
@@ -1545,21 +2202,11 @@ render_frame:
     b .Lhdr_y
 .Lhdr_done:
 
-    // Bottom 2px neon accent line on header (y = 26..27)
-    mov w0, #0
-    mov w1, #26
-    mov w2, w20
-    mov w3, #2
-    movz w4, #0xFFF0, lsl #16
-    movk w4, #0xEA00            // Cyan neon (ABGR: 0xFFFFEA00 -> R=00, G=EA, B=FF)
-    bl rf_fill_rect
-
-    // Title text: "NANO APK FINDER" + "ARM64"
     mov w0, #10
     mov w1, #10
     adrp x2, str_title
     add x2, x2, :lo12:str_title
-    mov w3, #-1                 // White 0xFFFFFFFF
+    mov w3, #-1
     mov w4, #24
     bl rf_draw_text
 
@@ -1568,16 +2215,76 @@ render_frame:
     adrp x2, str_arch
     add x2, x2, :lo12:str_arch
     movz w3, #0xFF80, lsl #16
-    movk w3, #0xFF80            // Bright mint/cyan
+    movk w3, #0xFF80
     mov w4, #8
     bl rf_draw_text
 
-    // ------------------------------------------------------------------------
-    // 3. Search Box (x=8..282, y=33..59) & [GO] Button (x=288..352, y=33..59)
-    // ------------------------------------------------------------------------
-    // Outer border (pulsing cyan if keyboard active)
+    // Tab 0 [BUSCAR] (x=0..180, y=28..48) & Tab 1 [DESCARGAS] (x=180..360)
+    adrp x0, g_active_tab
+    ldr w26, [x0, :lo12:g_active_tab]
+
+    // Tab 0 background
+    mov w0, #0
+    mov w1, #28
+    mov w2, #180
+    mov w3, #20
+    movz w4, #0xFF40, lsl #16
+    movk w4, #0x2818
+    movz w5, #0xFF20, lsl #16
+    movk w5, #0x120A
+    cmp w26, #0
+    csel w4, w4, w5, eq
+    bl rf_fill_rect
+
+    // Tab 1 background
+    mov w0, #180
+    mov w1, #28
+    mov w2, #180
+    mov w3, #20
+    movz w4, #0xFF40, lsl #16
+    movk w4, #0x2818
+    movz w5, #0xFF20, lsl #16
+    movk w5, #0x120A
+    cmp w26, #1
+    csel w4, w4, w5, eq
+    bl rf_fill_rect
+
+    // Active tab bottom neon underline
+    mov w0, #0
+    mov w1, #180
+    cmp w26, #0
+    csel w0, w0, w1, eq
+    mov w1, #46
+    mov w2, #180
+    mov w3, #2
+    movz w4, #0xFFF0, lsl #16
+    movk w4, #0xEA00
+    bl rf_fill_rect
+
+    // Tab labels
+    mov w0, #62
+    mov w1, #34
+    adrp x2, str_tab_search
+    add x2, x2, :lo12:str_tab_search
+    mov w3, #-1
+    mov w4, #10
+    bl rf_draw_text
+
+    mov w0, #226
+    mov w1, #34
+    adrp x2, str_tab_downloads
+    add x2, x2, :lo12:str_tab_downloads
+    mov w3, #-1
+    mov w4, #12
+    bl rf_draw_text
+
+    cbnz w26, .Lrender_downloads_tab
+
+    // ========================================================================
+    // TAB 0: SEARCH UI
+    // ========================================================================
     mov w0, #8
-    mov w1, #33
+    mov w1, #53
     mov w2, #274
     mov w3, #26
     movz w4, #0xFF80, lsl #16
@@ -1591,19 +2298,18 @@ render_frame:
     bl rf_fill_rect
 
     mov w0, #10
-    mov w1, #35
+    mov w1, #55
     mov w2, #270
     mov w3, #22
     movz w4, #0xFF20, lsl #16
-    movk w4, #0x1008            // Dark navy interior
+    movk w4, #0x1008
     bl rf_fill_rect
 
-    // Query text or placeholder
     adrp x0, g_query_len
     ldr w0, [x0, :lo12:g_query_len]
     cbz w0, .Lsb_placeholder
     mov w0, #14
-    mov w1, #42
+    mov w1, #62
     add x2, x25, #OFF_QUERY
     mov w3, #-1
     mov w4, #32
@@ -1612,7 +2318,7 @@ render_frame:
 
 .Lsb_placeholder:
     mov w0, #14
-    mov w1, #42
+    mov w1, #62
     adrp x2, str_hint
     add x2, x2, :lo12:str_hint
     movz w3, #0xFF90, lsl #16
@@ -1621,7 +2327,6 @@ render_frame:
     bl rf_draw_text
 
 .Lsb_cursor:
-    // Blinking cursor '_' every 16 frames
     tst w24, #16
     b.eq .Lgo_btn
     adrp x0, g_query_len
@@ -1630,7 +2335,7 @@ render_frame:
     add w0, w0, #14
     cmp w0, #270
     b.ge .Lgo_btn
-    mov w1, #50
+    mov w1, #70
     mov w2, #7
     mov w3, #2
     movz w4, #0xFFFF, lsl #16
@@ -1638,23 +2343,22 @@ render_frame:
     bl rf_fill_rect
 
 .Lgo_btn:
-    // [GO] button
     mov w0, #288
-    mov w1, #33
+    mov w1, #53
     mov w2, #64
     mov w3, #26
     movz w4, #0xFF40, lsl #16
-    movk w4, #0xC000            // Emerald green
+    movk w4, #0xC000
     adrp x5, g_app_state
     ldr w5, [x5, :lo12:g_app_state]
     cbz w5, .Lgo_col
     movz w4, #0xFF40, lsl #16
-    movk w4, #0x90D0            // Amber when busy
+    movk w4, #0x90D0
 .Lgo_col:
     bl rf_fill_rect
 
     mov w0, #304
-    mov w1, #42
+    mov w1, #62
     adrp x2, str_go
     add x2, x2, :lo12:str_go
     movz w3, #0xFF10, lsl #16
@@ -1662,59 +2366,59 @@ render_frame:
     mov w4, #6
     bl rf_draw_text
 
-    // ------------------------------------------------------------------------
-    // 4. Status Strip (y = 66..78)
-    // ------------------------------------------------------------------------
+    // Status Strip (y = 85)
     mov w0, #10
-    mov w1, #67
+    mov w1, #85
     add x2, x25, #OFF_STATUS
     movz w3, #0xFFE0, lsl #16
     movk w3, #0xF080
     mov w4, #42
     bl rf_draw_text
 
-    // ------------------------------------------------------------------------
-    // 5. Results List Cards (y = 84 .. buf_h - 46)
-    // ------------------------------------------------------------------------
+    // Results List (y = 100 .. bottom_clip)
     adrp x0, g_result_cnt
     ldr w26, [x0, :lo12:g_result_cnt]
     adrp x0, g_scroll_y
     ldr w27, [x0, :lo12:g_scroll_y]
-    sub w28, w21, #46           // list bottom clip
+    sub w28, w21, #48
+    adrp x0, g_kb_active
+    ldr w0, [x0, :lo12:g_kb_active]
+    cbz w0, .Llist_loop_init
+    sub w28, w21, #176
 
-    mov w10, #0                 // i = 0
+.Llist_loop_init:
+    mov w10, #0
 .Lcard_loop:
     cmp w10, w26
     b.ge .Lcards_done
 
-    mov w0, #44
+    mov w0, #52
     mul w11, w10, w0
-    add w11, w11, #84
-    sub w11, w11, w27           // card_y = 84 + i*44 - scroll_y
+    add w11, w11, #100
+    sub w11, w11, w27           // card_y
 
-    add w12, w11, #40
-    cmp w12, #84
+    add w12, w11, #48
+    cmp w12, #100
     b.lt .Lcard_next
     cmp w11, w28
     b.ge .Lcards_done
 
-    // Save loop index & card_y on stack
     stp x10, x11, [sp, #-16]!
 
-    // Card background
+    // Card box (48px tall)
     mov w0, #8
     mov w1, w11
     mov w2, #344
-    mov w3, #40
+    mov w3, #48
     movz w4, #0xFF34, lsl #16
     movk w4, #0x2014
     bl rf_fill_rect
 
-    // Left neon accent stripe colored procedurally by index
+    // Left neon stripe
     mov w0, #8
     mov w1, w11
     mov w2, #4
-    mov w3, #40
+    mov w3, #48
     and w4, w10, #3
     adrp x5, pal_sources
     add x5, x5, :lo12:pal_sources
@@ -1728,39 +2432,70 @@ render_frame:
     add x12, x12, x0
     stp x12, xzr, [sp, #-16]!
 
-    // Draw App Title
-    mov w0, #18
-    add w1, w11, #7
-    add x2, x12, #RES_TITLE
-    mov w3, #-1
-    mov w4, #36
-    bl rf_draw_text
+    // App Icon (32x32 at x=16, y=card_y+8)
+    ldr w0, [x12, #RES_ICON_OK]
+    cbz w0, .Ldraw_proc_icon
+    ldr x10, [sp, #16]          // restore slot index
+    mov w0, #ICON_STRIDE
+    mul w0, w10, w0
+    add x2, x25, #OFF_ICONS
+    add x2, x2, x0              // x2 = 32x32 RGBA pixel array
+    mov w0, #16
+    add w1, w11, #8
+    bl rf_draw_bitmap_32x32
+    b .Ldraw_card_text
 
-    // Draw "[SOURCE]" + " v<version>"
+.Ldraw_proc_icon:
+    // Procedural fallback icon box + initial letter
+    mov w0, #16
+    add w1, w11, #8
+    mov w2, #32
+    mov w3, #32
+    movz w4, #0xFF55, lsl #16
+    movk w4, #0x3520
+    bl rf_fill_rect
     ldr x12, [sp]
     ldr x11, [sp, #24]
-    mov w0, #18
-    add w1, w11, #23
+    mov w0, #28
+    add w1, w11, #20
+    add x2, x12, #RES_TITLE
+    mov w3, #-1
+    mov w4, #1
+    bl rf_draw_text
+
+.Ldraw_card_text:
+    ldr x12, [sp]
+    ldr x11, [sp, #24]
+    mov w0, #54
+    add w1, w11, #10
+    add x2, x12, #RES_TITLE
+    mov w3, #-1
+    mov w4, #32
+    bl rf_draw_text
+
+    ldr x12, [sp]
+    ldr x11, [sp, #24]
+    mov w0, #54
+    add w1, w11, #28
     add x2, x12, #RES_SRC
     movz w3, #0xFFA0, lsl #16
     movk w3, #0xE860
-    mov w4, #10
+    mov w4, #11
     bl rf_draw_text
 
     ldr x12, [sp], #16
     ldr x11, [sp, #8]
-    mov w0, #108
-    add w1, w11, #23
+    mov w0, #150
+    add w1, w11, #28
     add x2, x12, #RES_VER
     movz w3, #0xFFC0, lsl #16
     movk w3, #0xB0A0
-    mov w4, #20
+    mov w4, #18
     bl rf_draw_text
 
-    // Draw Procedural Download Icon (x=324, y=card_y+10)
     ldr x11, [sp, #8]
-    mov w0, #324
-    add w1, w11, #10
+    mov w0, #326
+    add w1, w11, #14
     movz w2, #0xFF80, lsl #16
     movk w2, #0xFF40
     bl rf_draw_dl_icon
@@ -1771,9 +2506,150 @@ render_frame:
     b .Lcard_loop
 .Lcards_done:
 
-    // ------------------------------------------------------------------------
-    // 6. Bottom Bar: Procedural Progress Bar or [CLR] + Sources Legend
-    // ------------------------------------------------------------------------
+    // If keyboard active, render procedural QWERTY keyboard over bottom 174px
+    adrp x0, g_kb_active
+    ldr w0, [x0, :lo12:g_kb_active]
+    cbz w0, .Lrender_bottom_bar
+    bl render_vkb
+    b .Lrf_unlock
+
+    // ========================================================================
+    // TAB 1: DOWNLOADS MANAGER UI
+    // ========================================================================
+.Lrender_downloads_tab:
+    // Title + [REFRESH] button
+    mov w0, #10
+    mov w1, #62
+    adrp x2, str_dl_hdr
+    add x2, x2, :lo12:str_dl_hdr
+    movz w3, #0xFFE0, lsl #16
+    movk w3, #0xF080
+    mov w4, #28
+    bl rf_draw_text
+
+    mov w0, #256
+    mov w1, #54
+    mov w2, #96
+    mov w3, #26
+    movz w4, #0xFF60, lsl #16
+    movk w4, #0x8020
+    bl rf_fill_rect
+    mov w0, #268
+    mov w1, #63
+    adrp x2, str_refresh
+    add x2, x2, :lo12:str_refresh
+    mov w3, #-1
+    mov w4, #9
+    bl rf_draw_text
+
+    adrp x0, g_dl_cnt
+    ldr w26, [x0, :lo12:g_dl_cnt]
+    cbnz w26, .Ldl_list_start
+    mov w0, #40
+    mov w1, #140
+    adrp x2, str_dl_empty
+    add x2, x2, :lo12:str_dl_empty
+    movz w3, #0xFFB0, lsl #16
+    movk w3, #0x9080
+    mov w4, #36
+    bl rf_draw_text
+    b .Lrender_bottom_bar
+
+.Ldl_list_start:
+    adrp x0, g_scroll_y
+    ldr w27, [x0, :lo12:g_scroll_y]
+    sub w28, w21, #48
+    mov w10, #0
+
+.Ldl_card_loop:
+    cmp w10, w26
+    b.ge .Lrender_bottom_bar
+    mov w0, #46
+    mul w11, w10, w0
+    add w11, w11, #92
+    sub w11, w11, w27
+    add w12, w11, #42
+    cmp w12, #92
+    b.lt .Ldl_card_next
+    cmp w11, w28
+    b.ge .Lrender_bottom_bar
+
+    stp x10, x11, [sp, #-16]!
+
+    mov w0, #8
+    mov w1, w11
+    mov w2, #344
+    mov w3, #42
+    movz w4, #0xFF34, lsl #16
+    movk w4, #0x2014
+    bl rf_fill_rect
+
+    // Green APK badge
+    mov w0, #8
+    mov w1, w11
+    mov w2, #4
+    mov w3, #42
+    movz w4, #0xFF40, lsl #16
+    movk w4, #0xD000
+    bl rf_fill_rect
+
+    mov w0, #DL_STRIDE
+    mul w0, w10, w0
+    add x12, x25, #OFF_DOWNLOADS
+    add x12, x12, x0
+    stp x12, xzr, [sp, #-16]!
+
+    mov w0, #18
+    add w1, w11, #8
+    mov x2, x12
+    mov w3, #-1
+    mov w4, #34
+    bl rf_draw_text
+
+    ldr x12, [sp], #16
+    ldr w0, [x12, #DL_SIZE_KB]
+    add x1, x25, #OFF_NUM
+    bl int_to_str
+    add x0, x25, #OFF_NUM
+    adrp x1, str_kb_tap
+    add x1, x1, :lo12:str_kb_tap
+    bl asm_strcat
+    ldr x11, [sp, #8]
+    mov w0, #18
+    add w1, w11, #26
+    add x2, x25, #OFF_NUM
+    movz w3, #0xFFA0, lsl #16
+    movk w3, #0xE860
+    mov w4, #28
+    bl rf_draw_text
+
+    // [X] delete button (x=310..346, y=card_y+8..card_y+34)
+    ldr x11, [sp, #8]
+    mov w0, #310
+    add w1, w11, #8
+    mov w2, #36
+    mov w3, #26
+    movz w4, #0xFF30, lsl #16
+    movk w4, #0x2090
+    bl rf_fill_rect
+    ldr x11, [sp, #8]
+    mov w0, #324
+    add w1, w11, #17
+    adrp x2, str_x
+    add x2, x2, :lo12:str_x
+    mov w3, #-1
+    mov w4, #2
+    bl rf_draw_text
+
+    ldp x10, x11, [sp], #16
+.Ldl_card_next:
+    add w10, w10, #1
+    b .Ldl_card_loop
+
+    // ========================================================================
+    // Bottom Bar (Progress Bar when downloading, or Legend + [CLR])
+    // ========================================================================
+.Lrender_bottom_bar:
     sub w11, w21, #44
     mov w0, #0
     mov w1, w11
@@ -1788,14 +2664,13 @@ render_frame:
     cmp w0, #STATE_DOWNLOADING
     b.eq .Ldraw_prog
 
-    // Idle / Searching bottom bar: legend + [CLR] button
     mov w0, #10
     sub w1, w21, #26
     adrp x2, str_sources
     add x2, x2, :lo12:str_sources
     movz w3, #0xFFB0, lsl #16
     movk w3, #0x8070
-    mov w4, #34
+    mov w4, #35
     bl rf_draw_text
 
     mov w0, #296
@@ -1803,7 +2678,7 @@ render_frame:
     mov w2, #56
     mov w3, #24
     movz w4, #0xFF50, lsl #16
-    movk w4, #0x3080            // Crimson/magenta [CLR]
+    movk w4, #0x3080
     bl rf_fill_rect
 
     mov w0, #312
@@ -1816,7 +2691,6 @@ render_frame:
     b .Lrf_unlock
 
 .Ldraw_prog:
-    // Progress track (x=10..350, y=buf_h-34..buf_h-14)
     mov w0, #10
     sub w1, w21, #34
     mov w2, #340
@@ -1825,29 +2699,27 @@ render_frame:
     movk w4, #0x2418
     bl rf_fill_rect
 
-    // Progress fill width = (pct * 336) / 100
     adrp x0, g_dl_pct
     ldr w26, [x0, :lo12:g_dl_pct]
     mov w0, #336
     mul w27, w26, w0
     mov w0, #100
-    udiv w27, w27, w0           // fill_w
+    udiv w27, w27, w0
 
-    // Animated diagonal barber-pole procedural fill!
-    sub w11, w21, #32           // y0
-    add w12, w11, #16           // y1
+    sub w11, w21, #32
+    add w12, w11, #16
 .Lpb_y:
     cmp w11, w12
     b.ge .Lpb_txt
     mul w0, w11, w22
     add x1, x23, x0, lsl #2
-    add x1, x1, #48             // x start = 12 px (12 * 4 bytes)
+    add x1, x1, #48
     mov w14, #0
 .Lpb_x:
     cmp w14, w27
     b.ge .Lpb_ny
     add w3, w14, w11
-    add w3, w3, w24             // (x + y + frame) diagonal stripe
+    add w3, w3, w24
     tst w3, #8
     movz w4, #0xFF60, lsl #16
     movk w4, #0xFF20
@@ -1862,7 +2734,6 @@ render_frame:
     b .Lpb_y
 
 .Lpb_txt:
-    // Print "<pct>% (<dl> KB)" inside progress bar
     mov w0, w26
     add x1, x25, #OFF_NUM
     bl int_to_str
@@ -1894,8 +2765,284 @@ render_frame:
     ret
 
 // ============================================================================
-// Procedural Drawing Primitives (read frame state from x20=w, x21=h, x22=stride, x23=bits)
+// Procedural On-Screen QWERTY Keyboard Renderer (174 px at bottom)
 // ============================================================================
+render_vkb:
+    stp x29, x30, [sp, #-64]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    stp x21, x22, [sp, #32]
+    stp x23, x24, [sp, #48]
+
+    sub w19, w21, #174          // y0 = buf_h - 174
+    // Background panel + top neon divider
+    mov w0, #0
+    mov w1, w19
+    mov w2, w20
+    mov w3, #174
+    movz w4, #0xFF1C, lsl #16
+    movk w4, #0x100A
+    bl rf_fill_rect
+
+    mov w0, #0
+    mov w1, w19
+    mov w2, w20
+    mov w3, #2
+    movz w4, #0xFFF0, lsl #16
+    movk w4, #0xEA00
+    bl rf_fill_rect
+
+    // Row 0: 10 keys ("1234567890")
+    add w0, w19, #4
+    mov w1, #5
+    mov w2, #35
+    mov w3, #10
+    adrp x4, vkb_row0
+    add x4, x4, :lo12:vkb_row0
+    bl rf_draw_key_row
+
+    // Row 1: 10 keys ("qwertyuiop")
+    add w0, w19, #38
+    mov w1, #5
+    mov w2, #35
+    mov w3, #10
+    adrp x4, vkb_row1
+    add x4, x4, :lo12:vkb_row1
+    bl rf_draw_key_row
+
+    // Row 2: 9 keys ("asdfghjkl")
+    add w0, w19, #72
+    mov w1, #18
+    mov w2, #36
+    mov w3, #9
+    adrp x4, vkb_row2
+    add x4, x4, :lo12:vkb_row2
+    bl rf_draw_key_row
+
+    // Row 3: 9 keys ("zxcvbnm.-")
+    add w0, w19, #106
+    mov w1, #18
+    mov w2, #36
+    mov w3, #9
+    adrp x4, vkb_row3
+    add x4, x4, :lo12:vkb_row3
+    bl rf_draw_key_row
+
+    // Row 4 action buttons (y = y0 + 140, h = 30)
+    add w24, w19, #140
+    // [v] hide (x=6, w=40)
+    mov w0, #6
+    mov w1, w24
+    mov w2, #40
+    mov w3, #30
+    movz w4, #0xFF40, lsl #16
+    movk w4, #0x2820
+    bl rf_fill_rect
+    mov w0, #22
+    add w1, w24, #11
+    adrp x2, str_v
+    add x2, x2, :lo12:str_v
+    mov w3, #-1
+    mov w4, #2
+    bl rf_draw_text
+
+    // [IME] native keyboard trigger (x=50, w=44)
+    mov w0, #50
+    mov w1, w24
+    mov w2, #44
+    mov w3, #30
+    movz w4, #0xFF55, lsl #16
+    movk w4, #0x3020
+    bl rf_fill_rect
+    mov w0, #60
+    add w1, w24, #11
+    adrp x2, str_ime
+    add x2, x2, :lo12:str_ime
+    mov w3, #-1
+    mov w4, #4
+    bl rf_draw_text
+
+    // [SPACE] (x=98, w=126)
+    mov w0, #98
+    mov w1, w24
+    mov w2, #126
+    mov w3, #30
+    movz w4, #0xFF44, lsl #16
+    movk w4, #0x2A1C
+    bl rf_fill_rect
+    mov w0, #141
+    add w1, w24, #11
+    adrp x2, str_space
+    add x2, x2, :lo12:str_space
+    mov w3, #-1
+    mov w4, #6
+    bl rf_draw_text
+
+    // [DEL] (x=228, w=56)
+    mov w0, #228
+    mov w1, w24
+    mov w2, #56
+    mov w3, #30
+    movz w4, #0xFF40, lsl #16
+    movk w4, #0x2880
+    bl rf_fill_rect
+    mov w0, #244
+    add w1, w24, #11
+    adrp x2, str_del
+    add x2, x2, :lo12:str_del
+    mov w3, #-1
+    mov w4, #4
+    bl rf_draw_text
+
+    // [GO] (x=288, w=66)
+    mov w0, #288
+    mov w1, w24
+    mov w2, #66
+    mov w3, #30
+    movz w4, #0xFF40, lsl #16
+    movk w4, #0xC000
+    bl rf_fill_rect
+    mov w0, #313
+    add w1, w24, #11
+    adrp x2, str_go
+    add x2, x2, :lo12:str_go
+    movz w3, #0xFF10, lsl #16
+    movk w3, #0x1008
+    mov w4, #3
+    bl rf_draw_text
+
+    ldp x23, x24, [sp, #48]
+    ldp x21, x22, [sp, #32]
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #64
+    ret
+
+// rf_draw_key_row(w0=y, w1=x0, w2=pitch, w3=count, x4=chars)
+rf_draw_key_row:
+    stp x29, x30, [sp, #-64]!
+    mov x29, sp
+    stp x19, x24, [sp, #16]
+    stp x25, x26, [sp, #32]
+    stp x27, xzr, [sp, #48]
+
+    mov w19, w0                 // y
+    mov w24, w1                 // x
+    mov w25, w2                 // pitch
+    mov w26, w3                 // count
+    mov x27, x4                 // chars ptr
+
+.Ldkr_loop:
+    cbz w26, .Ldkr_done
+    // Keycap background
+    mov w0, w24
+    mov w1, w19
+    sub w2, w25, #2
+    mov w3, #30
+    movz w4, #0xFF42, lsl #16
+    movk w4, #0x281A
+    bl rf_fill_rect
+
+    // Top highlight 1px bevel
+    mov w0, w24
+    mov w1, w19
+    sub w2, w25, #2
+    mov w3, #1
+    movz w4, #0xFF80, lsl #16
+    movk w4, #0x5038
+    bl rf_fill_rect
+
+    // Centered 8x8 glyph
+    sub w0, w25, #10
+    lsr w0, w0, #1
+    add w0, w24, w0
+    add w1, w19, #11
+    ldrb w2, [x27], #1
+    mov w3, #-1
+    bl rf_draw_char
+
+    add w24, w24, w25
+    sub w26, w26, #1
+    b .Ldkr_loop
+
+.Ldkr_done:
+    ldp x27, xzr, [sp, #48]
+    ldp x25, x26, [sp, #32]
+    ldp x19, x24, [sp, #16]
+    ldp x29, x30, [sp], #64
+    ret
+
+// ============================================================================
+// Procedural Drawing Primitives (read x20=w, x21=h, x22=stride, x23=bits)
+// ============================================================================
+
+// rf_draw_bitmap_32x32(w0=x, w1=y, x2=pixels_rgba) with alpha blending
+rf_draw_bitmap_32x32:
+    mov w3, #0                  // row = 0..31
+.Lbm_y:
+    cmp w3, #32
+    b.ge .Lbm_ret
+    add w4, w1, w3              // py
+    cmp w4, #0
+    b.lt .Lbm_ny
+    cmp w4, w21
+    b.ge .Lbm_ret
+    mul w5, w4, w22
+    add x6, x23, x5, lsl #2     // dst row
+    mov w7, #0                  // col = 0..31
+.Lbm_x:
+    cmp w7, #32
+    b.ge .Lbm_ny
+    ldr w9, [x2], #4
+    add w8, w0, w7              // px
+    cmp w8, #0
+    b.lt .Lbm_nx
+    cmp w8, w20
+    b.ge .Lbm_nx
+    lsr w10, w9, #24            // alpha 0..255
+    cbz w10, .Lbm_nx
+    cmp w10, #250
+    b.lt .Lbm_blend
+    str w9, [x6, x8, lsl #2]
+    b .Lbm_nx
+.Lbm_blend:
+    ldr w11, [x6, x8, lsl #2]   // dst pixel
+    mov w12, #255
+    sub w12, w12, w10           // inv_alpha
+    // R
+    and w13, w9, #0xFF
+    and w14, w11, #0xFF
+    mul w13, w13, w10
+    madd w13, w14, w12, w13
+    lsr w13, w13, #8
+    // G
+    ubfx w14, w9, #8, #8
+    ubfx w15, w11, #8, #8
+    mul w14, w14, w10
+    madd w14, w15, w12, w14
+    lsr w14, w14, #8
+    // B
+    ubfx w15, w9, #16, #8
+    ubfx w16, w11, #16, #8
+    mul w15, w15, w10
+    madd w15, w16, w12, w15
+    lsr w15, w15, #8
+    movz w17, #0xFF00, lsl #16
+    orr w17, w17, w15, lsl #16
+    orr w17, w17, w14, lsl #8
+    orr w17, w17, w13
+    str w17, [x6, x8, lsl #2]
+.Lbm_nx:
+    add w7, w7, #1
+    b .Lbm_x
+.Lbm_ny:
+    cmp w4, #0
+    b.ge .Lbm_ny_ok
+    add x2, x2, #128            // skip whole clipped row (32 * 4B)
+.Lbm_ny_ok:
+    add w3, w3, #1
+    b .Lbm_y
+.Lbm_ret:
+    ret
 
 // rf_fill_rect(w0=x, w1=y, w2=rw, w3=rh, w4=color)
 rf_fill_rect:
@@ -1903,8 +3050,8 @@ rf_fill_rect:
     b.ge .Lfr_ret
     cmp w1, w21
     b.ge .Lfr_ret
-    add w5, w0, w2              // x1
-    add w6, w1, w3              // y1
+    add w5, w0, w2
+    add w6, w1, w3
     cmp w5, #0
     b.le .Lfr_ret
     cmp w6, #0
@@ -1949,24 +3096,24 @@ rf_draw_char:
 .Ldc_lookup:
     adrp x4, font8x8
     add x4, x4, :lo12:font8x8
-    add x4, x4, x2, lsl #3      // glyph ptr (8 bytes per char)
+    add x4, x4, x2, lsl #3
 
-    mov w5, #0                  // row = 0..7
+    mov w5, #0
 .Ldc_row:
     cmp w5, #8
     b.ge .Ldc_ret
-    add w6, w1, w5              // py
+    add w6, w1, w5
     cmp w6, #0
     b.lt .Ldc_next_row
     cmp w6, w21
     b.ge .Ldc_ret
 
-    ldrb w7, [x4, x5]           // row byte
+    ldrb w7, [x4, x5]
     cbz w7, .Ldc_next_row
     mul w8, w6, w22
     add x9, x23, x8, lsl #2
 
-    mov w10, #0                 // col = 0..7
+    mov w10, #0
 .Ldc_col:
     cmp w10, #8
     b.ge .Ldc_next_row
@@ -1974,7 +3121,7 @@ rf_draw_char:
     lsr w11, w11, w10
     tst w7, w11
     b.eq .Ldc_next_col
-    add w12, w0, w10            // px
+    add w12, w0, w10
     cmp w12, #0
     b.lt .Ldc_next_col
     cmp w12, w20
@@ -1996,12 +3143,12 @@ rf_draw_text:
     stp x19, x20, [sp, #16]
     stp x21, x22, [sp, #32]
 
-    mov w19, w0                 // x
-    mov w13, w1                 // y
-    mov x14, x2                 // str
-    mov w15, w3                 // color
-    mov w16, w4                 // max_chars
-    mov w17, #0                 // count
+    mov w19, w0
+    mov w13, w1
+    mov x14, x2
+    mov w15, w3
+    mov w16, w4
+    mov w17, #0
 .Ldt_loop:
     cmp w17, w16
     b.ge .Ldt_done
@@ -2010,7 +3157,6 @@ rf_draw_text:
     mov w0, w19
     mov w1, w13
     mov w3, w15
-    // Save x13..x17 across rf_draw_char? rf_draw_char does NOT modify x13..x17!
     bl rf_draw_char
     add w19, w19, #8
     add w17, w17, #1
@@ -2021,7 +3167,6 @@ rf_draw_text:
     ldp x29, x30, [sp], #48
     ret
 
-// rf_draw_dl_icon(w0=x, w1=y, w2=color) — 18x18 mathematical download icon
 rf_draw_dl_icon:
     stp x29, x30, [sp, #-32]!
     mov x29, sp
@@ -2030,42 +3175,36 @@ rf_draw_dl_icon:
     mov w13, w1
     mov w14, w2
 
-    // Vertical shaft (x+7, y+2, w=4, h=8)
     add w0, w19, #7
     add w1, w13, #2
     mov w2, #4
     mov w3, #8
     mov w4, w14
     bl rf_fill_rect
-    // Arrowhead row 1 (x+4, y+8, w=10, h=2)
     add w0, w19, #4
     add w1, w13, #8
     mov w2, #10
     mov w3, #2
     mov w4, w14
     bl rf_fill_rect
-    // Arrowhead row 2 (x+6, y+10, w=6, h=2)
     add w0, w19, #6
     add w1, w13, #10
     mov w2, #6
     mov w3, #2
     mov w4, w14
     bl rf_fill_rect
-    // Arrowhead tip (x+8, y+12, w=2, h=2)
     add w0, w19, #8
     add w1, w13, #12
     mov w2, #2
     mov w3, #2
     mov w4, w14
     bl rf_fill_rect
-    // Tray bottom (x+2, y+15, w=14, h=2)
     add w0, w19, #2
     add w1, w13, #15
     mov w2, #14
     mov w3, #2
     mov w4, w14
     bl rf_fill_rect
-    // Tray left/right ticks
     add w0, w19, #2
     add w1, w13, #12
     mov w2, #2
@@ -2097,7 +3236,6 @@ alloc_result_slot:
     mov w3, #RES_STRIDE
     mul w1, w1, w3
     add x0, x2, x1
-    // Zero-init 384 bytes
     mov w4, #0
 .Lars_z:
     cmp w4, #RES_STRIDE
@@ -2121,7 +3259,6 @@ commit_result_slot:
 .Lcrs_ret:
     ret
 
-// asm_strncpy(x0=dst, x1=src, w2=maxlen)
 asm_strncpy:
     cbz w2, .Lncpy_ret
     mov w3, #0
@@ -2139,7 +3276,6 @@ asm_strncpy:
 .Lncpy_ret:
     ret
 
-// asm_strcat(x0=dst, x1=src)
 asm_strcat:
     mov w2, #0
 .Lcat_end:
@@ -2156,7 +3292,6 @@ asm_strcat:
 .Lcat_ret:
     ret
 
-// asm_strstr(x0=haystack, x1=needle) -> x0 = match ptr or 0
 asm_strstr:
     ldrb w2, [x1]
     cbz w2, .Lss_ret
@@ -2182,7 +3317,6 @@ asm_strstr:
 .Lss_ret:
     ret
 
-// copy_json_str(x0=src, x1=dst, w2=max) -> returns updated src ptr past '"'
 copy_json_str:
     mov w3, #0
 .Lcj_l:
@@ -2288,7 +3422,7 @@ copy_html_text:
     b.eq .Lch_l
     cmp w4, #' '
     b.ne .Lch_put
-    cbz w3, .Lch_l              // trim leading spaces
+    cbz w3, .Lch_l
 .Lch_put:
     cmp w3, w2
     b.ge .Lch_l
@@ -2299,7 +3433,6 @@ copy_html_text:
     strb wzr, [x1, x3]
     ret
 
-// url_encode(x0=src, x1=dst)
 url_encode:
     mov w2, #0
 .Lue_l:
@@ -2317,7 +3450,56 @@ url_encode:
     strb wzr, [x1, x2]
     ret
 
-// int_to_str(w0=val, x1=dst)
+slug_encode:
+    mov w2, #0
+.Lse_l:
+    ldrb w3, [x0], #1
+    cbz w3, .Lse_end
+    cmp w3, #' '
+    b.ne .Lse_put
+    mov w3, #'-'
+.Lse_put:
+    strb w3, [x1, x2]
+    add w2, w2, #1
+    cmp w2, #60
+    b.lt .Lse_l
+.Lse_end:
+    strb wzr, [x1, x2]
+    ret
+
+make_safe_filename:             // x0=title, x1=dst (max 32 chars alnum/_)
+    mov w2, #0
+.Lmsf_l:
+    ldrb w3, [x0], #1
+    cbz w3, .Lmsf_end
+    cmp w3, #'0'
+    b.lt .Lmsf_dash
+    cmp w3, #'9'
+    b.le .Lmsf_ok
+    cmp w3, #'A'
+    b.lt .Lmsf_dash
+    cmp w3, #'Z'
+    b.le .Lmsf_ok
+    cmp w3, #'a'
+    b.lt .Lmsf_dash
+    cmp w3, #'z'
+    b.le .Lmsf_ok
+.Lmsf_dash:
+    mov w3, #'_'
+.Lmsf_ok:
+    strb w3, [x1, x2]
+    add w2, w2, #1
+    cmp w2, #32
+    b.lt .Lmsf_l
+.Lmsf_end:
+    cbnz w2, .Lmsf_nul
+    mov w3, #'a'
+    strb w3, [x1, x2]
+    add w2, w2, #1
+.Lmsf_nul:
+    strb wzr, [x1, x2]
+    ret
+
 int_to_str:
     sub sp, sp, #32
     mov w2, #0
@@ -2342,50 +3524,71 @@ int_to_str:
     ret
 
 // ============================================================================
-// Read-Only Data: Strings, Patterns & 760-byte Packed 8x8 ASCII Bitmap Font
+// Read-Only Data: Keyboard Rows, Strings, Patterns & 8x8 ASCII Bitmap Font
 // ============================================================================
 .section .rodata
 .align 2
 
 pal_sources:
-    .word 0xFF40D000            // Cyan/Green
-    .word 0xFFFF9020            // Blue/Azure
-    .word 0xFF20A0FF            // Orange
-    .word 0xFFE050E0            // Violet
+    .word 0xFF40D000
+    .word 0xFFFF9020
+    .word 0xFF20A0FF
+    .word 0xFFE050E0
+
+vkb_row0:           .ascii "1234567890"
+vkb_row1:           .ascii "qwertyuiop"
+vkb_row2:           .ascii "asdfghjkl"
+vkb_row3:           .ascii "zxcvbnm.-"
 
 str_title:          .asciz "NANO APK FINDER"
 str_arch:           .asciz "ARM64"
-str_hint:           .asciz "Tap here & type app name..."
+str_tab_search:     .asciz "BUSCAR"
+str_tab_downloads:  .asciz "DESCARGAS"
+str_hint:           .asciz "Toca aqui para escribir..."
 str_go:             .asciz "GO"
 str_clr:            .asciz "CLR"
-str_sources:        .asciz "APTOIDE | FDROID | UPTO | APKM"
-str_ready:          .asciz "TAP SEARCH BAR TO TYPE QUERY"
-str_srch_aptoide:   .asciz "SEARCHING APTOIDE API..."
-str_srch_fdroid:    .asciz "SEARCHING F-DROID REPO..."
-str_srch_uptodown:  .asciz "SEARCHING UPTODOWN..."
-str_srch_apkmirror: .asciz "SEARCHING APKMIRROR..."
-str_found_pre:      .asciz "FOUND "
-str_found_post:     .asciz " APKS - TAP TO INSTALL"
-str_no_results:     .asciz "NO APKS FOUND (CHECK NETWORK)"
-str_resolving:      .asciz "RESOLVING DIRECT APK URL..."
-str_downloading:    .asciz "DOWNLOADING APK..."
-str_installing:     .asciz "LAUNCHING ANDROID INSTALLER..."
-str_dl_err:         .asciz "DOWNLOAD/INSTALL ERROR"
+str_v:              .asciz "v"
+str_ime:            .asciz "IME"
+str_space:          .asciz "ESPACIO"
+str_del:            .asciz "DEL"
+str_x:              .asciz "X"
+str_refresh:        .asciz "ACTUALIZAR"
+str_dl_hdr:         .asciz "APKS DESCARGADOS (TAP=INST)"
+str_dl_empty:       .asciz "NO HAY APKS DESCARGADOS AUN"
+str_kb_tap:         .asciz " KB  [TOCA PARA INSTALAR]"
+str_sources:        .asciz "APTOIDE|MALAVIDA|FDROID|UPTO|APKM"
+str_ready:          .asciz "TOCA LA BARRA Y USA EL TECLADO"
+str_srch_aptoide:   .asciz "BUSCANDO EN APTOIDE..."
+str_srch_malavida:  .asciz "BUSCANDO EN MALAVIDA..."
+str_srch_fdroid:    .asciz "BUSCANDO EN F-DROID..."
+str_srch_uptodown:  .asciz "BUSCANDO EN UPTODOWN..."
+str_srch_apkmirror: .asciz "BUSCANDO EN APKMIRROR..."
+str_found_pre:      .asciz "ENCONTRADOS "
+str_found_post:     .asciz " APKS - TOCA UNO"
+str_no_results:     .asciz "SIN RESULTADOS (REVISA RED)"
+str_resolving:      .asciz "OBTENIENDO ENLACE APK..."
+str_downloading:    .asciz "DESCARGANDO APK..."
+str_installing:     .asciz "ABRIENDO INSTALADOR ANDROID..."
+str_dl_err:         .asciz "ERROR AL DESCARGAR/INSTALAR"
 str_pct_kb:         .asciz "% DL"
-str_apk_suffix:     .asciz "/nano_dl.apk"
+str_slash:          .asciz "/"
 str_underscore:     .asciz "_"
 str_apk_ext:        .asciz ".apk"
 str_dl_suffix:      .asciz "/download"
+str_dl_suffix_mv:   .asciz "download"
+str_fdroid_icon_end:.asciz "/en-US/icon.png"
 str_latest:         .asciz "latest"
 str_release:        .asciz "release"
 
 src_aptoide:        .asciz "[APTOIDE]"
+src_malavida:       .asciz "[MALAVIDA]"
 src_fdroid:         .asciz "[F-DROID]"
 src_uptodown:       .asciz "[UPTO]"
 src_apkmirror:      .asciz "[APKM]"
 
 str_url_aptoide:    .asciz "https://ws75.aptoide.com/api/7/apps/search?query="
-str_url_aptoide_end:.asciz "&limit=6"
+str_url_aptoide_end:.asciz "&limit=5"
+str_url_malavida:   .asciz "https://www.malavida.com/en/s/"
 str_url_fdroid:     .asciz "https://search.f-droid.org/?q="
 str_url_fdroid_api: .asciz "https://f-droid.org/api/v1/packages/"
 str_url_fdroid_repo:.asciz "https://f-droid.org/repo/"
@@ -2396,13 +3599,20 @@ str_dw_prefix:      .asciz "https://dw.uptodown.com/dwn/"
 
 pat_data_obj:       .asciz "\"data\":{"
 pat_json_name:      .asciz "\"name\":\""
+pat_json_icon:      .asciz "\"icon\":\""
 pat_json_ver:       .asciz "\"vername\":\""
 pat_json_path:      .asciz "\"path\":\""
 pat_http:           .asciz "http"
+pat_mv_soft:        .asciz "https://www.malavida.com/en/soft/"
+pat_android_seg:    .asciz "/android/"
+pat_mv_icon:        .asciz "https://imag.malavida.com/mvimg/"
+pat_mv_dl:          .asciz "https://dl.malavida.com/"
+pat_mv_btn:         .asciz "btn-download"
 pat_fdroid_pkg:     .asciz "/packages/"
 pat_fd_vername:     .asciz "\"versionName\":\""
 pat_fd_vercode:     .asciz "\"versionCode\":"
 pat_uptodown_href:  .asciz ".en.uptodown.com/android\""
+pat_upto_icon:      .asciz "https://img.utdstc.com/icon/"
 pat_apkm_href:      .asciz "class=\"fontBlack\""
 pat_href:           .asciz "href=\""
 pat_gt:             .asciz ">"
@@ -2531,13 +3741,16 @@ g_input:        .quad 0
 g_looper:       .quad 0
 g_frame:        .word 0
 g_app_state:    .word 0
+g_active_tab:   .word 0
 g_result_cnt:   .word 0
+g_dl_cnt:       .word 0
 g_scroll_y:     .word 0
 g_dl_pct:       .word 0
 g_dl_kb:        .word 0
 g_tot_kb:       .word 0
 g_query_len:    .word 0
 g_kb_active:    .word 0
+g_vkb_flash:    .word 0
 g_touch_down:   .word 0
 g_touch_y0:     .word 0
 g_scroll_y0:    .word 0
