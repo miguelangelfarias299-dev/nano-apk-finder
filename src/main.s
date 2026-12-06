@@ -1202,6 +1202,7 @@ search_worker:
     bl asm_strcat
 
     // Fetch 32x32 RGBA icons asynchronously into OFF_ICONS
+    b .Lsw_done
     mov w21, #0
 .Lsw_icon_loop:
     cmp w21, w20
